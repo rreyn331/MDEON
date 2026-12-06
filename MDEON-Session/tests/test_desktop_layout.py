@@ -53,11 +53,113 @@ class DesktopMonitorLayoutTests(unittest.TestCase):
         desktop.cell_w = 100
         desktop.cell_h = 100
         desktop.modal_title = ""
-        desktop._load_wallpaper_surface = lambda path, _width, _height: path
+        desktop._load_wallpaper_surface = lambda path, _width=None, _height=None: path
         desktop.show_default_monitor_recovery = lambda: setattr(
             desktop, "recovery_shown", True
         )
         return desktop
+
+    def test_native_icon_surface_cache_uses_lru_eviction(self):
+        theme = object.__new__(DESKTOP_MODULE.XdgIconTheme)
+        theme.CACHE_LIMIT = 2
+        theme.cache = DESKTOP_MODULE.OrderedDict()
+        theme.path_cache = DESKTOP_MODULE.OrderedDict()
+
+        def find_icon_path(names: list[str]) -> str:
+            return names[0]
+
+        def load_surface(path: str) -> object:
+            return object()
+
+        theme.find_icon_path = find_icon_path
+        theme.load_surface_from_file = load_surface
+
+        first = theme.get_cairo_surface(["first"])
+        theme.get_cairo_surface(["second"])
+        self.assertIs(theme.get_cairo_surface(["first"]), first)
+        theme.get_cairo_surface(["third"])
+
+        self.assertEqual(list(theme.cache), [("first",), ("third",)])
+        self.assertIs(theme.cache[("first",)], first)
+        self.assertNotIn(("second",), theme.cache)
+
+        for index in range(3):
+            theme._remember_path(f"icon-{index}", f"/icons/{index}.png")
+        self.assertEqual(list(theme.path_cache), ["icon-1", "icon-2"])
+
+    def test_png_icon_uses_cairo_surface_without_python_pixel_buffer(self):
+        theme = object.__new__(DESKTOP_MODULE.XdgIconTheme)
+        theme.target_size = 24
+        with tempfile.TemporaryDirectory() as temp_dir:
+            icon_path = Path(temp_dir) / "icon.png"
+            source = DESKTOP_MODULE.cairo.ImageSurface(
+                DESKTOP_MODULE.cairo.FORMAT_ARGB32, 48, 48
+            )
+            source.write_to_png(str(icon_path))
+
+            surface = theme.load_surface_from_file(str(icon_path))
+
+        self.assertEqual((surface.get_width(), surface.get_height()), (24, 24))
+
+    def test_large_directory_refresh_triggers_explicit_garbage_collection(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            desktop_dir = Path(temp_dir) / "Desktop"
+            desktop_dir.mkdir()
+            for index in range(64):
+                (desktop_dir / f"item-{index}").touch()
+
+            desktop = object.__new__(DESKTOP_MODULE.MdeonCoreDesktop)
+            desktop.items = []
+            desktop.desktop_dir = desktop_dir
+            desktop.config = {}
+            desktop.selected_indices = set()
+            desktop.layout_icons = lambda: None
+            desktop._get_exact_icon_and_name = lambda path: (["text-x-generic"], path.name)
+
+            with (
+                patch.object(
+                    DESKTOP_MODULE,
+                    "TRASH_FILES_DIR",
+                    Path(temp_dir) / "trash",
+                ),
+                patch.object(DESKTOP_MODULE.gc, "collect") as collect,
+            ):
+                desktop.refresh_items()
+
+        self.assertEqual(len(desktop.items), 64)
+        collect.assert_called_once_with()
+
+    def test_wallpaper_source_surface_is_shared_and_cropped_on_render(self):
+        if not DESKTOP_MODULE.HAVE_PIL:
+            self.skipTest("Pillow is not available")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            wallpaper_path = Path(temp_dir) / "wallpaper.png"
+            image = DESKTOP_MODULE.Image.new("RGB", (400, 100), (255, 0, 0))
+            for x in range(150, 250):
+                for y in range(100):
+                    image.putpixel((x, y), (0, 0, 255))
+            image.save(wallpaper_path)
+
+            desktop = object.__new__(DESKTOP_MODULE.MdeonCoreDesktop)
+            desktop.wallpaper_surfaces = {}
+            surface = desktop._load_wallpaper_surface(str(wallpaper_path), 100, 100)
+            reused_surface = desktop._load_wallpaper_surface(str(wallpaper_path), 200, 100)
+
+            self.assertIs(surface, reused_surface)
+            self.assertEqual((surface.get_width(), surface.get_height()), (400, 100))
+            desktop.surface = DESKTOP_MODULE.cairo.ImageSurface(
+                DESKTOP_MODULE.cairo.FORMAT_RGB24, 100, 100
+            )
+            desktop.ctx = DESKTOP_MODULE.cairo.Context(desktop.surface)
+            desktop._paint_monitor_wallpaper(
+                {"x": 0, "y": 0, "width": 100, "height": 100},
+                surface,
+            )
+            rendered_path = Path(temp_dir) / "rendered.png"
+            desktop.surface.write_to_png(str(rendered_path))
+            with DESKTOP_MODULE.Image.open(rendered_path) as rendered:
+                self.assertEqual(rendered.convert("RGB").getpixel((50, 50)), (0, 0, 255))
 
     def test_config_backup_rotation_keeps_two_previous_versions(self):
         with tempfile.TemporaryDirectory() as temp_dir:

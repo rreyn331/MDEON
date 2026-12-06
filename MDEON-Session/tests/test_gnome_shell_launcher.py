@@ -23,7 +23,7 @@ class GnomeShellLauncherTests(unittest.TestCase):
         self.assertTrue(mode["hasWorkspaces"])
         self.assertEqual(mode["panel"], {"left": [], "center": [], "right": []})
         metadata_path = (
-            ROOT.parent
+            ROOT.parent.parent
             / "mdeon-panel/extensions/gnome/mdeon-panel-window-manager@roy/metadata.json"
         )
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -59,6 +59,7 @@ class GnomeShellLauncherTests(unittest.TestCase):
                 "PATH": f"{temp_path}:{env['PATH']}",
                 "MDEON_TEST_SETTINGS_LOG": str(settings_log),
                 "MDEON_TEST_SHELL_LOG": str(shell_log),
+                "MDEON_SESSION_COMPOSITOR": "gnome-shell",
             })
             subprocess.run(
                 [str(LAUNCHER), "--test-argument"],
@@ -77,7 +78,7 @@ class GnomeShellLauncherTests(unittest.TestCase):
                 shell_log.read_text(encoding="utf-8").splitlines(),
                 [
                     "--wayland --mode=mdeon --test-argument",
-                    "wayland|MDEON|MDEON|gnome-shell",
+                    "wayland|MDEON:GNOME|MDEON|gnome-shell",
                 ],
             )
 
