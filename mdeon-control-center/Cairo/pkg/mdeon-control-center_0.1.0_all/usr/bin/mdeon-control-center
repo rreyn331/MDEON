@@ -1,0 +1,11 @@
+#!/bin/sh
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/mdeon-control-center"
+if ! mkdir -p "$state_dir"; then
+    printf 'Could not create log directory: %s\n' "$state_dir" >&2
+    exit 1
+fi
+
+nohup python3 /usr/share/mdeon-control-center/src "$@" \
+    >> "$state_dir/control-center.log" 2>&1 </dev/null &
+printf 'MDEON Control Center started (PID %s). Log: %s/control-center.log\n' \
+    "$!" "$state_dir"

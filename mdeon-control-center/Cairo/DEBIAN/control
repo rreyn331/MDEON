@@ -1,0 +1,10 @@
+Package: mdeon-control-center
+Version: 2026-11-29
+Section: x11
+Priority: optional
+Architecture: all
+Maintainer: MDEON Team <you@example.com>
+Depends: python3, python3-gi, gir1.2-gtk-4.0, python3-cairo, python3-xlib, python3-pywayland, gir1.2-rsvg-2.0, libx11-6, libxkbcommon0
+Description: MDEON Control Center
+ A Cairo and X11 based settings launcher that uses the GTK4 icon theme
+ and organizes MDEON and system administrative utilities.

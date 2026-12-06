@@ -1,0 +1,1038 @@
+#!/usr/bin/env python3
+
+import os
+import sys
+import glob
+import time
+import stat
+import shutil
+import tempfile
+import subprocess
+import configparser
+from dataclasses import dataclass
+
+from cairo_native import (
+    KEY_BACKSPACE,
+    KEY_DELETE,
+    KEY_DOWN,
+    KEY_END,
+    KEY_ESCAPE,
+    KEY_HOME,
+    KEY_PAGE_DOWN,
+    KEY_PAGE_UP,
+    KEY_RETURN,
+    KEY_TAB,
+    KEY_UP,
+    TextBuffer,
+    draw_button,
+    draw_scrollbar,
+    draw_text,
+    scrollbar_offset_at,
+    scrollbar_thumb,
+    run_window,
+)
+
+SESSION_DIRS = [
+    ("X11", "/usr/share/xsessions"),
+    ("Wayland", "/usr/share/wayland-sessions"),
+]
+
+ALLOWED_DIRS = [
+    "/usr/share/xsessions",
+    "/usr/share/wayland-sessions",
+]
+
+BACKUP_DIR = "/var/backups/session-item-editor"
+MAX_DESKTOP_SIZE = 512 * 1024
+
+
+def determine_app_path():
+    """
+    Return the absolute path to this script.
+
+    This intentionally allows current-directory testing. For production,
+    install the file root-owned at /usr/local/bin/session-item-editor.
+    """
+    env_path = os.environ.get("SESSION_ITEM_EDITOR_APP_PATH")
+    if env_path:
+        return os.path.abspath(env_path)
+
+    argv0 = sys.argv[0]
+
+    if os.path.sep in argv0:
+        return os.path.abspath(argv0)
+
+    found = shutil.which(argv0)
+    if found:
+        return os.path.abspath(found)
+
+    return os.path.abspath(argv0)
+
+
+APP_PATH = determine_app_path()
+
+
+def path_is_secure_for_production(path):
+    """
+    Production-safe means:
+      - regular file
+      - owned by root
+      - not group-writable
+      - not world-writable
+
+    For current-directory testing, insecure paths are allowed, but the app
+    prints a warning.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False, "could not stat application path"
+
+    if not stat.S_ISREG(st.st_mode):
+        return False, "application path is not a regular file"
+
+    if st.st_uid != 0:
+        return False, "application file is not owned by root"
+
+    if st.st_mode & stat.S_IWGRP:
+        return False, "application file is group-writable"
+
+    if st.st_mode & stat.S_IWOTH:
+        return False, "application file is world-writable"
+
+    return True, "secure"
+
+
+# ============================================================
+# Privileged helper mode
+# ============================================================
+
+def helper_die(message, code=2):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def helper_ensure_root():
+    if os.geteuid() != 0:
+        helper_die("This helper mode must be run as root through pkexec.", 1)
+
+
+def helper_warn_if_testing_path():
+    secure, reason = path_is_secure_for_production(APP_PATH)
+
+    if not secure:
+        print(
+            "WARNING: session-item-editor is running helper mode from a "
+            f"non-production-secure path: {APP_PATH}\n"
+            f"Reason: {reason}\n"
+            "This is allowed for testing, but for real use install it "
+            "root-owned at /usr/local/bin/session-item-editor.",
+            file=sys.stderr,
+        )
+
+
+def helper_checked_target(path):
+    if not os.path.isabs(path):
+        helper_die("Target path must be absolute.")
+
+    allowed_real_dirs = [os.path.realpath(d) for d in ALLOWED_DIRS]
+
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        helper_die("Target file does not exist.")
+    except OSError as exc:
+        helper_die(f"Could not inspect target file: {exc}")
+
+    if stat.S_ISLNK(lst.st_mode):
+        helper_die("Refusing to modify symbolic links.")
+
+    if not stat.S_ISREG(lst.st_mode):
+        helper_die("Target is not a regular file.")
+
+    real_path = os.path.realpath(path)
+    real_dir = os.path.dirname(real_path)
+    base = os.path.basename(real_path)
+
+    if real_dir not in allowed_real_dirs:
+        helper_die("Target path is outside the allowed session directories.")
+
+    if not base.endswith(".desktop"):
+        helper_die("Target file must end with .desktop.")
+
+    return real_path
+
+
+def helper_validate_desktop_data(data):
+    if len(data) > MAX_DESKTOP_SIZE:
+        helper_die("Desktop file is too large.")
+
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        helper_die("Desktop file must be valid UTF-8.")
+
+    parser = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+    )
+    parser.optionxform = str
+
+    try:
+        parser.read_string(text)
+    except Exception as exc:
+        helper_die(f"Invalid desktop file syntax: {exc}")
+
+    if not parser.has_section("Desktop Entry"):
+        helper_die("Desktop file must contain a [Desktop Entry] section.")
+
+    return text
+
+
+def helper_read_user_source_file(source_path):
+    """
+    Safely read the temporary source file created by the unprivileged GUI.
+    """
+    if not os.path.isabs(source_path):
+        helper_die("Source path must be absolute.")
+
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    try:
+        fd = os.open(source_path, flags)
+    except OSError as exc:
+        helper_die(f"Could not open source file: {exc}")
+
+    try:
+        st = os.fstat(fd)
+
+        if not stat.S_ISREG(st.st_mode):
+            helper_die("Source is not a regular file.")
+
+        if st.st_size > MAX_DESKTOP_SIZE:
+            helper_die("Source desktop file is too large.")
+
+        chunks = []
+        remaining = MAX_DESKTOP_SIZE + 1
+
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+
+            chunks.append(chunk)
+            remaining -= len(chunk)
+
+        data = b"".join(chunks)
+
+        if len(data) > MAX_DESKTOP_SIZE:
+            helper_die("Source desktop file is too large.")
+
+        return data
+
+    finally:
+        os.close(fd)
+
+
+def helper_fsync_directory(path):
+    flags = os.O_RDONLY
+
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return
+
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def helper_prepare_backup_dir():
+    os.makedirs(BACKUP_DIR, mode=0o755, exist_ok=True)
+
+    try:
+        st = os.lstat(BACKUP_DIR)
+    except OSError as exc:
+        helper_die(f"Could not inspect backup directory: {exc}")
+
+    if stat.S_ISLNK(st.st_mode):
+        helper_die("Backup directory must not be a symbolic link.")
+
+    if not stat.S_ISDIR(st.st_mode):
+        helper_die("Backup path is not a directory.")
+
+    if st.st_uid != 0:
+        helper_die("Backup directory must be owned by root.")
+
+    if st.st_mode & stat.S_IWOTH:
+        helper_die("Backup directory must not be world-writable.")
+
+    if st.st_mode & stat.S_IWGRP:
+        helper_die("Backup directory must not be group-writable.")
+
+
+def helper_make_backup(target):
+    helper_prepare_backup_dir()
+
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    unique = f"{os.getpid()}-{time.time_ns()}"
+    kind = os.path.basename(os.path.dirname(target))
+    base = os.path.basename(target)
+
+    backup_name = f"{kind}-{base}.{timestamp}.{unique}.bak"
+    backup_path = os.path.join(BACKUP_DIR, backup_name)
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    try:
+        out_fd = os.open(backup_path, flags, 0o644)
+    except OSError as exc:
+        helper_die(f"Could not create backup file: {exc}")
+
+    try:
+        with open(target, "rb") as src, os.fdopen(out_fd, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+
+        os.chmod(backup_path, 0o644)
+        helper_fsync_directory(BACKUP_DIR)
+
+    except Exception:
+        try:
+            os.unlink(backup_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+    return backup_path
+
+
+def helper_write_file_atomically(target, data):
+    target_dir = os.path.dirname(target)
+    target_base = os.path.basename(target)
+
+    try:
+        st = os.stat(target)
+    except OSError as exc:
+        helper_die(f"Could not stat target before writing: {exc}")
+
+    fd = None
+    tmp_path = None
+
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{target_base}.",
+            suffix=".tmp",
+            dir=target_dir,
+        )
+
+        os.fchown(fd, st.st_uid, st.st_gid)
+        os.fchmod(fd, st.st_mode & 0o7777)
+
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(tmp_path, target)
+        tmp_path = None
+        helper_fsync_directory(target_dir)
+
+    except Exception as exc:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+
+        helper_die(f"Could not write target file: {exc}")
+
+
+def helper_action_write(target_path, source_path):
+    target = helper_checked_target(target_path)
+    data = helper_read_user_source_file(source_path)
+
+    helper_validate_desktop_data(data)
+
+    backup_path = helper_make_backup(target)
+    helper_write_file_atomically(target, data)
+
+    print(f"Updated {target}")
+    print(f"Backup saved to {backup_path}")
+
+
+def helper_action_delete(target_path):
+    target = helper_checked_target(target_path)
+
+    backup_path = helper_make_backup(target)
+
+    try:
+        os.unlink(target)
+        helper_fsync_directory(os.path.dirname(target))
+    except OSError as exc:
+        helper_die(f"Could not delete target file: {exc}")
+
+    print(f"Deleted {target}")
+    print(f"Backup saved to {backup_path}")
+
+
+def helper_set_hidden_data(data, hidden):
+    text = helper_validate_desktop_data(data)
+    lines = text.splitlines(keepends=True)
+
+    section_start = None
+    section_end = None
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+
+        if not stripped:
+            continue
+
+        if stripped.startswith("#") or stripped.startswith(";"):
+            continue
+
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section_name = stripped[1:-1].strip()
+
+            if section_name == "Desktop Entry":
+                section_start = i
+                continue
+
+            if section_start is not None:
+                section_end = i
+                break
+
+    if section_start is None:
+        helper_die("Desktop file must contain a [Desktop Entry] section.")
+
+    if section_end is None:
+        section_end = len(lines)
+
+    hidden_indexes = []
+
+    for i in range(section_start + 1, section_end):
+        stripped = lines[i].lstrip()
+
+        if "=" not in stripped:
+            continue
+
+        key = stripped.split("=", 1)[0].strip()
+
+        if key.lower() == "hidden":
+            hidden_indexes.append(i)
+
+    newline = "\n"
+
+    for line in lines:
+        if line.endswith("\r\n"):
+            newline = "\r\n"
+            break
+
+    if hidden:
+        if hidden_indexes:
+            first = hidden_indexes[0]
+
+            if lines[first].endswith("\r\n"):
+                ending = "\r\n"
+            elif lines[first].endswith("\n"):
+                ending = "\n"
+            else:
+                ending = newline
+
+            lines[first] = f"Hidden=true{ending}"
+
+            for index in reversed(hidden_indexes[1:]):
+                del lines[index]
+        else:
+            if not lines[section_start].endswith("\n"):
+                lines[section_start] += newline
+
+            lines.insert(section_start + 1, f"Hidden=true{newline}")
+    else:
+        for index in reversed(hidden_indexes):
+            del lines[index]
+
+    new_text = "".join(lines)
+    new_data = new_text.encode("utf-8")
+
+    helper_validate_desktop_data(new_data)
+
+    return new_data
+
+
+def helper_action_set_hidden(target_path, hidden):
+    target = helper_checked_target(target_path)
+
+    try:
+        with open(target, "rb") as f:
+            data = f.read(MAX_DESKTOP_SIZE + 1)
+    except OSError as exc:
+        helper_die(f"Could not read target file: {exc}")
+
+    if len(data) > MAX_DESKTOP_SIZE:
+        helper_die("Target desktop file is too large.")
+
+    new_data = helper_set_hidden_data(data, hidden)
+
+    if new_data == data:
+        if hidden:
+            print(f"{target} is already hidden.")
+        else:
+            print(f"{target} is already visible.")
+        return
+
+    backup_path = helper_make_backup(target)
+    helper_write_file_atomically(target, new_data)
+
+    if hidden:
+        print(f"Hidden {target}")
+    else:
+        print(f"Shown {target}")
+
+    print(f"Backup saved to {backup_path}")
+
+
+def helper_usage():
+    helper_die(
+        "Usage:\n"
+        "  session-item-editor --helper write TARGET SOURCE\n"
+        "  session-item-editor --helper delete TARGET\n"
+        "  session-item-editor --helper hide TARGET\n"
+        "  session-item-editor --helper show TARGET",
+        2,
+    )
+
+
+def helper_main(argv):
+    helper_ensure_root()
+    helper_warn_if_testing_path()
+
+    if len(argv) < 3:
+        helper_usage()
+
+    action = argv[2]
+
+    if action == "write":
+        if len(argv) != 5:
+            helper_usage()
+
+        helper_action_write(argv[3], argv[4])
+        return 0
+
+    if action == "delete":
+        if len(argv) != 4:
+            helper_usage()
+
+        helper_action_delete(argv[3])
+        return 0
+
+    if action == "hide":
+        if len(argv) != 4:
+            helper_usage()
+
+        helper_action_set_hidden(argv[3], True)
+        return 0
+
+    if action == "show":
+        if len(argv) != 4:
+            helper_usage()
+
+        helper_action_set_hidden(argv[3], False)
+        return 0
+
+    helper_usage()
+    return 2
+
+
+# ============================================================
+# GUI mode
+# ============================================================
+
+@dataclass
+class SessionItem:
+    kind: str
+    path: str
+    name: str
+    exec_line: str
+    hidden: bool
+
+
+def read_desktop_metadata(path):
+    name = os.path.basename(path)
+    exec_line = ""
+    hidden = False
+
+    parser = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+    )
+    parser.optionxform = str
+
+    try:
+        parser.read(path, encoding="utf-8")
+
+        if parser.has_section("Desktop Entry"):
+            name = parser.get("Desktop Entry", "Name", fallback=name)
+            exec_line = parser.get("Desktop Entry", "Exec", fallback="")
+
+            hidden_value = parser.get("Desktop Entry", "Hidden", fallback="false")
+            hidden = hidden_value.strip().lower() in ("1", "true", "yes")
+    except Exception:
+        pass
+
+    return name, exec_line, hidden
+
+
+def gui_main(argv):
+    if os.geteuid() == 0:
+        print(
+            "Refusing to run the GUI as root.\n"
+            "Run this program as your normal user. Administrative actions use pkexec.",
+            file=sys.stderr,
+        )
+        return 1
+
+    secure, secure_reason = path_is_secure_for_production(APP_PATH)
+
+    class SessionItemEditor:
+        def __init__(self, width, height):
+            self.width, self.height = width, height
+            self.items = []
+            self.current_item = None
+            self.selected_index = -1
+            self.session_filter = "All"
+            self.list_offset = 0
+            self.editor_offset = 0
+            self.textbuffer = TextBuffer(multiline=True)
+            self.focus = "list"
+            self.scroll_drag = None
+            self.scroll_drag_offset = 0
+            self.pending_action = None
+            self.close_requested = False
+            self.status = ""
+            testing_warning = None
+            if not secure:
+                testing_warning = (
+                    f"TESTING MODE: {APP_PATH} ({secure_reason}); privileged actions "
+                    "run this same file as root."
+                )
+                print(testing_warning, file=sys.stderr)
+            self.reload_items()
+            if testing_warning:
+                self.status = testing_warning
+
+        def resize(self, width, height):
+            self.width, self.height = width, height
+
+        def _list_geometry(self):
+            list_width = int(min(340, self.width * 0.36))
+            return 12, 86, list_width, max(1, self.height - 108)
+
+        def _list_visible(self):
+            return max(1, int((self.height - 110) / 74))
+
+        def _list_damage(self):
+            return self._list_geometry()
+
+        def _editor_damage(self):
+            _x, _y, list_width, _height = self._list_geometry()
+            editor_x = list_width + 24
+            return editor_x, 100, self.width - editor_x - 12, max(1, self.height - 122)
+
+        def _list_scrollbar(self):
+            _x, _y, list_width, _height = self._list_geometry()
+            return 12 + list_width - 12, 88, 10, max(1, self.height - 112)
+
+        def _set_list_offset_from_pointer(self, y):
+            _x, track_y, _width, track_height = self._list_scrollbar()
+            self.list_offset = scrollbar_offset_at(
+                y, track_y, track_height, len(self.visible_items()),
+                self._list_visible(), self.scroll_drag_offset,
+            )
+
+        def draw(self, cr, width, height):
+            cr.set_source_rgb(0.96, 0.965, 0.97)
+            cr.paint()
+            draw_text(cr, 16, 29, "Session Item Editor", 20, bold=True)
+            controls = [
+                (16, "Reload", 80),
+                (104, "Apply Changes", 130),
+                (242, "Show Entry" if self.current_item and self.current_item.hidden else "Hide Entry", 110),
+                (360, "Delete", 82),
+            ]
+            for x, label, button_width in controls:
+                draw_button(cr, x, 42, button_width, 32, label, disabled=self.current_item is None and label != "Reload")
+            for x, label, button_width, session_filter in (
+                (460, "All", 52, "All"),
+                (518, "X11", 58, "X11"),
+                (582, "Wayland", 112, "Wayland"),
+            ):
+                draw_button(
+                    cr, x, 42, button_width, 32, label,
+                    active=self.session_filter == session_filter,
+                )
+            list_width = int(min(340, width * 0.36))
+            cr.rectangle(12, 86, list_width, height - 108)
+            cr.set_source_rgb(1, 1, 1)
+            cr.fill()
+            row_height = 74
+            visible = self._list_visible()
+            filtered_items = self.visible_items()
+            cr.save()
+            cr.rectangle(14, 86, max(1, list_width - 18), height - 108)
+            cr.clip()
+            for row, (index, item) in enumerate(filtered_items[self.list_offset:self.list_offset + visible]):
+                y = 88 + row * row_height
+                if index == self.selected_index:
+                    cr.rectangle(13, y, list_width - 2, row_height - 1)
+                    cr.set_source_rgb(0.85, 0.90, 0.96)
+                    cr.fill()
+                draw_text(cr, 22, y + 22, item.name[:38], 14, bold=True)
+                state = "Hidden" if item.hidden else "Visible"
+                draw_text(cr, 22, y + 42, f"{item.kind} - {state}", 12, (0.32, 0.34, 0.36))
+                draw_text(cr, 22, y + 60, item.path[:46], 11, (0.40, 0.42, 0.44))
+            cr.restore()
+            scrollbar_x, track_y, scrollbar_width, track_height = self._list_scrollbar()
+            draw_scrollbar(
+                cr, scrollbar_x, track_y, scrollbar_width, track_height,
+                len(filtered_items), visible, self.list_offset,
+            )
+            editor_x = int(list_width) + 24
+            editor_width = width - editor_x - 12
+            path_label = self.current_item.path if self.current_item else "Select a session item."
+            draw_text(cr, editor_x, 100, path_label[:100], 12)
+            cr.rectangle(editor_x, 110, editor_width, height - 132)
+            cr.set_source_rgb(1, 1, 1)
+            cr.fill()
+            cr.set_source_rgb(0.68, 0.70, 0.72)
+            cr.rectangle(editor_x + 0.5, 110.5, editor_width - 1, height - 133)
+            cr.stroke()
+            cr.save()
+            cr.rectangle(editor_x + 8, 118, editor_width - 16, height - 150)
+            cr.clip()
+            lines = self.textbuffer.text.split("\n")
+            line_height = 17
+            max_lines = max(1, int((height - 155) / line_height))
+            for line_index, line in enumerate(lines[self.editor_offset:self.editor_offset + max_lines]):
+                draw_text(cr, editor_x + 10, 132 + line_index * line_height, line, 12)
+            if self.focus == "editor" and self.current_item:
+                self.textbuffer.draw_cursor(cr, editor_x + 10, 132, line_height, self.editor_offset, 12)
+            cr.restore()
+            if self.status:
+                draw_text(cr, 16, height - 12, self.status[:150], 11, (0.35, 0.25, 0.12))
+            if self.pending_action:
+                cr.set_source_rgba(0.05, 0.06, 0.08, 0.55)
+                cr.rectangle(0, 0, width, height)
+                cr.fill()
+                cr.rectangle(width * 0.18, height * 0.32, width * 0.64, height * 0.34)
+                cr.set_source_rgb(1, 1, 1)
+                cr.fill()
+                draw_text(cr, width * 0.21, height * 0.40, self.pending_action["title"], 16, bold=True)
+                draw_text(cr, width * 0.21, height * 0.46, self.pending_action["detail"][:90], 12)
+                draw_button(cr, width * 0.52, height * 0.56, 90, 34, "Cancel")
+                draw_button(cr, width * 0.64, height * 0.56, 100, 34, "Confirm", active=True)
+
+        def reload_items(self):
+            self.current_item = None
+            self.selected_index = -1
+            self.list_offset = 0
+            self.scroll_drag = None
+            self.focus = "list"
+            self.textbuffer.set_text("")
+            self.items = []
+            for kind, directory in SESSION_DIRS:
+                for path in sorted(glob.glob(os.path.join(directory, "*.desktop"))):
+                    if os.path.islink(path) or not os.path.isfile(path):
+                        continue
+                    name, exec_line, hidden = read_desktop_metadata(path)
+                    self.items.append(SessionItem(kind, path, name, exec_line, hidden))
+            counts = {kind: sum(item.kind == kind for item in self.items) for kind in ("X11", "Wayland")}
+            self.status = (
+                f"Loaded {len(self.items)} session items "
+                f"({counts['X11']} X11, {counts['Wayland']} Wayland)."
+            )
+
+        def visible_items(self):
+            return [
+                (index, item)
+                for index, item in enumerate(self.items)
+                if self.session_filter == "All" or item.kind == self.session_filter
+            ]
+
+        def set_session_filter(self, session_filter):
+            self.session_filter = session_filter
+            self.selected_index = -1
+            self.current_item = None
+            self.textbuffer.set_text("")
+            self.focus = "list"
+            self.list_offset = 0
+            self.status = f"{session_filter} sessions: {len(self.visible_items())}."
+
+        def run_pkexec_helper(self, args):
+            command = ["pkexec", APP_PATH, "--helper", *args]
+            try:
+                completed = subprocess.run(
+                    command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                )
+                return completed.returncode, completed.stdout, completed.stderr
+            except FileNotFoundError as exc:
+                return 127, "", str(exc)
+
+        def handle_click(self, x, y, button):
+            if button != 1:
+                return
+            if self.pending_action:
+                if y >= self.height * 0.55 and self.width * 0.63 <= x <= self.width * 0.76:
+                    action = self.pending_action["action"]
+                    self.pending_action = None
+                    self.perform_action(action)
+                elif y >= self.height * 0.55 and self.width * 0.50 <= x < self.width * 0.63:
+                    self.pending_action = None
+                return
+            if 42 <= y <= 74:
+                if x < 100:
+                    self.reload_items()
+                elif x < 236 and self.current_item:
+                    self.pending_action = {
+                        "action": "apply",
+                        "title": "Apply changes to this session item?",
+                        "detail": f"{self.current_item.path} - authentication uses pkexec",
+                    }
+                elif x < 354 and self.current_item:
+                    action = "show" if self.current_item.hidden else "hide"
+                    self.pending_action = {
+                        "action": action,
+                        "title": f"{action.title()} this session item?",
+                        "detail": f"{self.current_item.path} - authentication uses pkexec",
+                    }
+                elif x < 454 and self.current_item:
+                    self.pending_action = {
+                        "action": "delete",
+                        "title": "Delete this session item?",
+                        "detail": f"{self.current_item.path} - backup saved under {BACKUP_DIR}",
+                    }
+                elif 460 <= x < 518:
+                    self.set_session_filter("All")
+                elif 518 <= x < 582:
+                    self.set_session_filter("X11")
+                elif 582 <= x < 720:
+                    self.set_session_filter("Wayland")
+                return
+            list_x, list_y, list_width, list_height = self._list_geometry()
+            scrollbar_x, track_y, scrollbar_width, track_height = self._list_scrollbar()
+            if (
+                scrollbar_x <= x <= scrollbar_x + scrollbar_width
+                and track_y <= y < track_y + track_height
+            ):
+                visible_items = self.visible_items()
+                thumb = scrollbar_thumb(
+                    track_y, track_height, len(visible_items),
+                    self._list_visible(), self.list_offset,
+                )
+                if thumb is not None:
+                    thumb_y, thumb_height = thumb
+                    self.scroll_drag = "list"
+                    if thumb_y <= y <= thumb_y + thumb_height:
+                        self.scroll_drag_offset = y - thumb_y
+                    else:
+                        self.scroll_drag_offset = thumb_height / 2
+                        old_offset = self.list_offset
+                        self._set_list_offset_from_pointer(y)
+                        if self.list_offset != old_offset:
+                            return self._list_damage()
+                return []
+            if list_x <= x <= list_x + list_width and list_y <= y < list_y + list_height:
+                row = int((y - 88) // 74)
+                visible_items = self.visible_items()
+                visible = self._list_visible()
+                position = self.list_offset + row
+                if 0 <= row < visible and 0 <= position < len(visible_items):
+                    self._select_item(position)
+                    self.focus = "list"
+                return
+            if x > list_width + 20 and y >= 110:
+                self.focus = "editor"
+                if self.current_item and y < self.height - 22:
+                    self.textbuffer.place_cursor(
+                        x, y, int(list_width) + 34, 132, 17, self.editor_offset, 12
+                    )
+
+        def _select_item(self, position):
+            visible_items = self.visible_items()
+            if not 0 <= position < len(visible_items):
+                return
+            self.selected_index, self.current_item = visible_items[position]
+            try:
+                with open(self.current_item.path, "r", encoding="utf-8") as source:
+                    self.textbuffer.set_text(source.read())
+                self.textbuffer.cursor = 0
+                self.textbuffer.anchor = 0
+                self.editor_offset = 0
+                self.status = ""
+            except OSError as exc:
+                self.textbuffer.set_text("")
+                self.status = f"Could not read session file: {exc}"
+
+        def handle_scroll(self, direction, x=None, y=None):
+            list_x, list_y, list_width, list_height = self._list_geometry()
+            over_list = (
+                x is not None and list_x <= x <= list_x + list_width
+                and y is not None and list_y <= y < list_y + list_height
+            )
+            if over_list or (x is None and self.focus == "list"):
+                visible_items = self.visible_items()
+                visible = self._list_visible()
+                old_offset = self.list_offset
+                self.list_offset = max(
+                    0,
+                    min(max(0, len(visible_items) - visible), self.list_offset + direction),
+                )
+                return self._list_damage() if self.list_offset != old_offset else []
+            else:
+                max_visible = max(1, int((self.height - 155) / 17))
+                old_offset = self.editor_offset
+                self.editor_offset = max(
+                    0,
+                    min(max(0, len(self.textbuffer.text.splitlines()) - max_visible), self.editor_offset + direction),
+                )
+                return self._editor_damage() if self.editor_offset != old_offset else []
+
+        def handle_motion(self, _x, y):
+            if self.scroll_drag != "list":
+                return []
+            old_offset = self.list_offset
+            self._set_list_offset_from_pointer(y)
+            return self._list_damage() if self.list_offset != old_offset else []
+
+        def handle_button_release(self, _button):
+            self.scroll_drag = None
+            return []
+
+        def handle_key(self, keysym, text, modifiers=0):
+            if keysym == KEY_ESCAPE:
+                if self.pending_action:
+                    self.pending_action = None
+                else:
+                    self.close_requested = True
+                return
+            if self.pending_action:
+                return
+            if keysym == KEY_TAB:
+                self.focus = "editor" if self.focus == "list" else "list"
+                return [self._list_damage(), self._editor_damage()]
+            if self.focus == "list" and keysym in (
+                KEY_UP, KEY_DOWN, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_HOME, KEY_END,
+            ):
+                visible_items = self.visible_items()
+                if not visible_items:
+                    return []
+                step = self._list_visible() if keysym in (KEY_PAGE_UP, KEY_PAGE_DOWN) else 1
+                positions = [position for position, (index, _item) in enumerate(visible_items) if index == self.selected_index]
+                current = positions[0] if positions else (
+                    -1 if keysym in (KEY_DOWN, KEY_PAGE_DOWN) else len(visible_items)
+                )
+                if keysym == KEY_HOME:
+                    position = 0
+                elif keysym == KEY_END:
+                    position = len(visible_items) - 1
+                else:
+                    position = current + (step if keysym in (KEY_DOWN, KEY_PAGE_DOWN) else -step)
+                    position = min(max(position, 0), len(visible_items) - 1)
+                if position < self.list_offset:
+                    self.list_offset = position
+                elif position >= self.list_offset + self._list_visible():
+                    self.list_offset = position - self._list_visible() + 1
+                self._select_item(position)
+                self.focus = "list"
+                return [
+                    self._list_damage(), self._editor_damage(),
+                    (0, self.height - 22, self.width, 22),
+                ]
+            if self.focus == "editor" and modifiers & 4 and text.lower() == "s":
+                if self.current_item:
+                    self.pending_action = {
+                        "action": "apply",
+                        "title": "Apply changes to this session item?",
+                        "detail": f"{self.current_item.path} - authentication uses pkexec",
+                    }
+                return
+            if self.focus == "editor":
+                self.textbuffer.handle_key(keysym, text, modifiers)
+                if keysym in (KEY_RETURN, KEY_BACKSPACE, KEY_DELETE):
+                    lines = self.textbuffer.text[:self.textbuffer.cursor].count("\n")
+                    max_visible = max(1, int((self.height - 155) / 17))
+                    if lines >= self.editor_offset + max_visible:
+                        self.editor_offset = lines - max_visible + 1
+
+        def perform_action(self, action):
+            if not self.current_item:
+                return
+            item = self.current_item
+            tmp_path = None
+            try:
+                if action == "apply":
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8", delete=False,
+                        prefix="session-item-editor-", suffix=".desktop"
+                    ) as tmp:
+                        tmp_path = tmp.name
+                        tmp.write(self.textbuffer.text)
+                    os.chmod(tmp_path, 0o600)
+                    code, stdout, stderr = self.run_pkexec_helper(
+                        ["write", item.path, tmp_path]
+                    )
+                else:
+                    code, stdout, stderr = self.run_pkexec_helper([action, item.path])
+                detail = stderr.strip() or stdout.strip()
+                if code == 0:
+                    success_message = detail or {
+                        "apply": "Session item updated.",
+                        "hide": "Session item hidden.",
+                        "show": "Session item shown.",
+                        "delete": "Session item deleted.",
+                    }[action]
+                    self.reload_items()
+                    self.status = success_message
+                elif code == 126:
+                    self.status = "Authentication was cancelled."
+                else:
+                    self.status = detail or f"Could not {action} session item (exit {code})."
+            except OSError as exc:
+                self.status = f"Session item operation failed: {exc}"
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError as exc:
+                        self.status = f"Could not remove temporary edit file: {exc}"
+
+    return run_window(SessionItemEditor, "Session Item Editor", 1024, 680)
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "--helper":
+        return helper_main(argv)
+
+    return gui_main(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

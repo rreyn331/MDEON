@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+import pathlib
+import stat
+import subprocess
+import pwd
+import grp
+import sys
+import os
+
+from cairo_native import (
+    KEY_DOWN,
+    KEY_END,
+    KEY_ESCAPE,
+    KEY_HOME,
+    KEY_PAGE_DOWN,
+    KEY_PAGE_UP,
+    KEY_RETURN,
+    KEY_TAB,
+    KEY_UP,
+    TextBuffer,
+    draw_button,
+    draw_scrollbar,
+    draw_text,
+    scrollbar_offset_at,
+    scrollbar_thumb,
+    run_window,
+)
+
+
+# ---------- helpers ----------
+
+def list_users():
+    return sorted({u.pw_name for u in pwd.getpwall()})
+
+
+def list_groups():
+    return sorted({g.gr_name for g in grp.getgrall()})
+
+
+def stat_perms(path):
+    m = path.stat().st_mode
+    return {
+        "r": {
+            "u": bool(m & stat.S_IRUSR),
+            "g": bool(m & stat.S_IRGRP),
+            "o": bool(m & stat.S_IROTH),
+        },
+        "w": {
+            "u": bool(m & stat.S_IWUSR),
+            "g": bool(m & stat.S_IWGRP),
+            "o": bool(m & stat.S_IWOTH),
+        },
+        "x": {
+            "u": bool(m & stat.S_IXUSR),
+            "g": bool(m & stat.S_IXGRP),
+            "o": bool(m & stat.S_IXOTH),
+        },
+    }
+
+
+def detect_owner_group(paths):
+    owners, groups = set(), set()
+    for p in paths:
+        st = p.stat()
+        owners.add(pwd.getpwuid(st.st_uid).pw_name)
+        groups.add(grp.getgrgid(st.st_gid).gr_name)
+
+    return (
+        owners.pop() if len(owners) == 1 else None,
+        groups.pop() if len(groups) == 1 else None,
+    )
+
+
+def common_parent(paths):
+    if not paths:
+        return None
+    parents = {p.parent for p in paths}
+    return parents.pop() if len(parents) == 1 else paths[0].parent
+
+
+def split_by_ownership(paths):
+    uid = os.getuid()
+    owned, foreign = [], []
+
+    for p in paths:
+        try:
+            if p.stat().st_uid == uid:
+                owned.append(p)
+            else:
+                foreign.append(p)
+        except Exception:
+            foreign.append(p)
+
+    return owned, foreign
+
+
+# ---------- app ----------
+
+class PermCtl:
+    def __init__(self, width, height):
+        self.width = width
+        self.height = height
+        self.files = []
+        self.auto_close = len(sys.argv) > 1
+        self.path_field = TextBuffer()
+        self.owner_field = TextBuffer()
+        self.group_field = TextBuffer()
+        self.focus = "list"
+        self.permissions = {perm: {who: None for who in "ugo"} for perm in "rwx"}
+        self.owner_initial = None
+        self.group_initial = None
+        self.recursive = False
+        self.status = "Enter a file or directory path, or launch with paths as arguments."
+        self.close_requested = False
+        self.chooser_mode = None
+        self.chooser_directory = None
+        self.chooser_entries = []
+        self.chooser_selected = set()
+        self.chooser_active = None
+        self.chooser_offset = 0
+        self.chooser_path_field = TextBuffer()
+        self.chooser_status = ""
+        self.chooser_focus = "list"
+        self.account_mode = None
+        self.account_entries = []
+        self.account_offset = 0
+        self.account_index = -1
+        self.account_scroll_drag = False
+        self.account_scroll_grab = 0
+
+        for arg in sys.argv[1:]:
+            path = pathlib.Path(arg).resolve()
+            if path.exists():
+                self.files.append(path)
+        self.files = list(dict.fromkeys(self.files))
+        if self.files:
+            self._load_existing_state()
+
+    def resize(self, width, height):
+        self.width, self.height = width, height
+
+    def draw(self, cr, width, height):
+        cr.set_source_rgb(0.96, 0.965, 0.97)
+        cr.paint()
+        draw_text(cr, 20, 34, "Permissions", 22, bold=True)
+        draw_text(cr, 20, 62, "Path", 13, (0.25, 0.27, 0.3))
+        self._field(cr, 20, 72, width - 122, 34, self.path_field, "path")
+        draw_button(cr, width - 92, 72, 72, 34, "Add")
+
+        draw_button(cr, 20, 116, 138, 30, "Select files...")
+        draw_button(cr, 166, 116, 154, 30, "Select folders...")
+
+        draw_text(cr, 20, 169, "Selected paths:", 13, bold=True)
+        paths = self.files[:2]
+        if not paths:
+            draw_text(cr, 22, 192, "No paths selected", 13, (0.48, 0.49, 0.51))
+        else:
+            for index, path in enumerate(paths):
+                draw_text(cr, 22, 192 + index * 19, self._fit_text(cr, str(path), width - 44), 12)
+            if len(self.files) > len(paths):
+                draw_text(cr, 22, 230, f"...and {len(self.files) - len(paths)} more", 11)
+
+        owner_changed = self.owner_field.text != (self.owner_initial or "")
+        group_changed = self.group_field.text != (self.group_initial or "")
+        draw_text(cr, 20, 248, "Owner (leave unchanged to keep current)", 13)
+        field_width = (width - 54) / 2
+        self._field(cr, 20, 257, field_width - 60, 34, self.owner_field, "owner", owner_changed)
+        draw_button(cr, 20 + field_width - 56, 257, 56, 34, "Pick")
+        group_x = width / 2 + 8
+        draw_text(cr, group_x, 248, "Group", 13)
+        self._field(cr, group_x, 257, field_width - 60, 34, self.group_field, "group", group_changed)
+        draw_button(cr, group_x + field_width - 56, 257, 56, 34, "Pick")
+
+        grid_x = 230
+        draw_text(cr, grid_x + 12, 318, "Owner", 13, bold=True)
+        draw_text(cr, grid_x + 100, 318, "Group", 13, bold=True)
+        draw_text(cr, grid_x + 186, 318, "Others", 13, bold=True)
+        rows = (("r", "Read"), ("w", "Write"), ("x", "Execute"))
+        for row, (perm, label) in enumerate(rows):
+            y = 341 + row * 42
+            draw_text(cr, 150, y + 20, label, 13)
+            for col, who in enumerate("ugo"):
+                x = grid_x + col * 88
+                state = self.permissions[perm][who]
+                cr.rectangle(x, y, 22, 22)
+                cr.set_source_rgb(1, 1, 1)
+                cr.fill_preserve()
+                cr.set_source_rgb(0.35, 0.37, 0.4)
+                cr.stroke()
+                if state is True:
+                    cr.move_to(x + 4, y + 11)
+                    cr.line_to(x + 9, y + 17)
+                    cr.line_to(x + 19, y + 5)
+                    cr.set_line_width(2)
+                    cr.stroke()
+                elif state is None and self.files:
+                    draw_text(cr, x + 5, y + 17, "-", 16, (0.2, 0.38, 0.61), True)
+        cr.rectangle(20, 453, 17, 17)
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill_preserve()
+        cr.set_source_rgb(0.35, 0.37, 0.4)
+        cr.stroke()
+        if self.recursive:
+            draw_text(cr, 22, 467, "x", 14, (0.2, 0.38, 0.61), True)
+        draw_text(cr, 47, 467, "Apply recursively", 13)
+
+        if self.status:
+            draw_text(cr, 20, min(490, height - 60), self._fit_text(cr, self.status, width - 40), 12, (0.28, 0.30, 0.32))
+        buttons = [
+            (20, "Clear", 78),
+            (108, "Show", 78),
+            (width - 198, "Cancel", 82),
+            (width - 106, "Apply", 86),
+        ]
+        for x, label, button_width in buttons:
+            draw_button(cr, x, height - 42, button_width, 30, label)
+        if self.chooser_mode:
+            self._draw_chooser(cr, width, height)
+        if self.account_mode:
+            self._draw_account_chooser(cr, width, height)
+
+    @staticmethod
+    def _fit_text(cr, value, width):
+        if cr.text_extents(value).x_advance <= width:
+            return value
+        low, high = 0, len(value)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if cr.text_extents(value[:middle] + "...").x_advance <= width:
+                low = middle
+            else:
+                high = middle - 1
+        return value[:low] + "..."
+
+    def _chooser_geometry(self, width, height):
+        x, y = width * 0.06, height * 0.06
+        dialog_width, dialog_height = width * 0.88, height * 0.88
+        list_x, list_y = x + 16, y + 78
+        footer_y = y + dialog_height - 48
+        return {
+            "x": x,
+            "y": y,
+            "width": dialog_width,
+            "height": dialog_height,
+            "path": (x + 16, y + 38, dialog_width - 178, 30),
+            "up": (x + dialog_width - 154, y + 38, 62, 30),
+            "go": (x + dialog_width - 84, y + 38, 68, 30),
+            "list": (list_x, list_y, dialog_width - 32, footer_y - list_y - 12),
+            "open": (x + 16, footer_y, 78, 30),
+            "current": (x + 102, footer_y, 142, 30),
+            "cancel": (x + dialog_width - 204, footer_y, 80, 30),
+            "accept": (x + dialog_width - 114, footer_y, 98, 30),
+        }
+
+    def _draw_chooser(self, cr, width, height):
+        geometry = self._chooser_geometry(width, height)
+        x, y, dialog_width, dialog_height = (
+            geometry["x"], geometry["y"], geometry["width"], geometry["height"]
+        )
+        cr.set_source_rgba(0.05, 0.06, 0.08, 0.62)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+        cr.rectangle(x, y, dialog_width, dialog_height)
+        cr.set_source_rgb(0.97, 0.975, 0.98)
+        cr.fill()
+        title = "Select files" if self.chooser_mode == "files" else "Select folders"
+        draw_text(cr, x + 16, y + 26, title, 17, bold=True)
+        status_width = dialog_width - 190
+        draw_text(
+            cr, x + 178, y + 26,
+            self._fit_text(cr, self.chooser_status, status_width),
+            11, (0.35, 0.30, 0.20),
+        )
+        self._field(cr, *geometry["path"], self.chooser_path_field, "chooser_path")
+        draw_button(cr, *geometry["up"], "Up")
+        draw_button(cr, *geometry["go"], "Go")
+        list_x, list_y, list_width, list_height = geometry["list"]
+        cr.rectangle(list_x, list_y, list_width, list_height)
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill()
+        cr.set_source_rgb(0.68, 0.70, 0.72)
+        cr.rectangle(list_x + 0.5, list_y + 0.5, list_width - 1, list_height - 1)
+        cr.stroke()
+        row_height = 25
+        visible = max(1, int((list_height - 2) / row_height))
+        for row, path in enumerate(self.chooser_entries[self.chooser_offset:self.chooser_offset + visible]):
+            row_y = list_y + 1 + row * row_height
+            if path in self.chooser_selected or path == self.chooser_active:
+                cr.rectangle(list_x + 1, row_y, list_width - 2, row_height)
+                cr.set_source_rgb(0.85, 0.90, 0.96)
+                cr.fill()
+            marker = "[x]" if path in self.chooser_selected else "[ ]"
+            kind = "Folder" if path.is_dir() else "File"
+            draw_text(cr, list_x + 8, row_y + 17, f"{marker}  {kind}: {path.name}"[:88], 12)
+        draw_button(cr, *geometry["open"], "Open Folder")
+        draw_button(
+            cr,
+            *geometry["current"],
+            "Add Current Folder" if self.chooser_mode == "folders" else " ",
+            disabled=self.chooser_mode != "folders",
+        )
+        draw_button(cr, *geometry["cancel"], "Cancel")
+        draw_button(cr, *geometry["accept"], "Select", active=True)
+
+    def _account_geometry(self, width, height):
+        x, y = width * 0.18, height * 0.10
+        dialog_width, dialog_height = width * 0.64, height * 0.80
+        list_x, list_y = x + 16, y + 60
+        footer_y = y + dialog_height - 48
+        return {
+            "x": x,
+            "y": y,
+            "width": dialog_width,
+            "height": dialog_height,
+            "list": (list_x, list_y, dialog_width - 32, footer_y - list_y - 12),
+            "cancel": (x + dialog_width - 202, footer_y, 82, 30),
+            "select": (x + dialog_width - 108, footer_y, 92, 30),
+        }
+
+    def _account_visible(self):
+        list_height = self._account_geometry(self.width, self.height)["list"][3]
+        return max(1, int((list_height - 2) / 28))
+
+    def _account_list_damage(self):
+        return self._account_geometry(self.width, self.height)["list"]
+
+    def _account_scrollbar(self):
+        list_x, list_y, list_width, list_height = self._account_list_damage()
+        return list_x + list_width - 12, list_y + 1, 10, max(1, list_height - 2)
+
+    def _set_account_offset_from_pointer(self, y):
+        _x, track_y, _width, track_height = self._account_scrollbar()
+        self.account_offset = scrollbar_offset_at(
+            y, track_y, track_height, len(self.account_entries),
+            self._account_visible(), self.account_scroll_grab,
+        )
+
+    def _draw_account_chooser(self, cr, width, height):
+        geometry = self._account_geometry(width, height)
+        x, y = geometry["x"], geometry["y"]
+        dialog_width, dialog_height = geometry["width"], geometry["height"]
+        cr.set_source_rgba(0.05, 0.06, 0.08, 0.62)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+        cr.rectangle(x, y, dialog_width, dialog_height)
+        cr.set_source_rgb(0.97, 0.975, 0.98)
+        cr.fill()
+        title = "Choose Owner" if self.account_mode == "owner" else "Choose Group"
+        draw_text(cr, x + 16, y + 32, title, 17, bold=True)
+        list_x, list_y, list_width, list_height = geometry["list"]
+        cr.rectangle(list_x, list_y, list_width, list_height)
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill()
+        cr.set_source_rgb(0.68, 0.70, 0.72)
+        cr.rectangle(list_x + 0.5, list_y + 0.5, list_width - 1, list_height - 1)
+        cr.stroke()
+        visible = self._account_visible()
+        cr.save()
+        cr.rectangle(list_x + 1, list_y + 1, list_width - 14, list_height - 2)
+        cr.clip()
+        if not self.account_entries:
+            draw_text(cr, list_x + 8, list_y + 20, "No accounts found.", 12)
+        for row, name in enumerate(
+            self.account_entries[self.account_offset:self.account_offset + visible]
+        ):
+            index = self.account_offset + row
+            row_y = list_y + 1 + row * 28
+            if index == self.account_index:
+                cr.rectangle(list_x + 1, row_y, list_width - 14, 28)
+                cr.set_source_rgb(0.85, 0.90, 0.96)
+                cr.fill()
+            draw_text(
+                cr, list_x + 8, row_y + 19,
+                self._fit_text(cr, name, list_width - 32), 12,
+            )
+        cr.restore()
+        scrollbar_x, track_y, scrollbar_width, track_height = self._account_scrollbar()
+        draw_scrollbar(
+            cr, scrollbar_x, track_y, scrollbar_width, track_height,
+            len(self.account_entries), visible, self.account_offset,
+        )
+        draw_button(cr, *geometry["cancel"], "Cancel")
+        draw_button(
+            cr, *geometry["select"], "Select", active=True,
+            disabled=self.account_index < 0,
+        )
+
+    def _open_account_chooser(self, kind):
+        self.account_mode = kind
+        self.account_entries = list_users() if kind == "owner" else list_groups()
+        field = self.owner_field if kind == "owner" else self.group_field
+        try:
+            self.account_index = self.account_entries.index(field.text.strip())
+        except ValueError:
+            self.account_index = 0 if self.account_entries else -1
+        self.account_offset = max(
+            0, self.account_index - self._account_visible() + 1,
+        )
+        self.account_scroll_drag = False
+        self.focus = kind
+
+    def _close_account_chooser(self):
+        kind = self.account_mode
+        self.account_mode = None
+        self.account_scroll_drag = False
+        if kind:
+            self.focus = kind
+
+    def _accept_account_selection(self):
+        if self.account_index < 0 or self.account_index >= len(self.account_entries):
+            return
+        kind = self.account_mode
+        name = self.account_entries[self.account_index]
+        if kind == "owner":
+            self.owner_field.set_text(name)
+        else:
+            self.group_field.set_text(name)
+        self._close_account_chooser()
+        label = "Owner" if kind == "owner" else "Group"
+        initial = self.owner_initial if kind == "owner" else self.group_initial
+        self.status = (
+            f"{label} unchanged: {name}."
+            if name == (initial or "")
+            else f"{label} set to {name}; click Apply to change ownership."
+        )
+
+    def _open_chooser(self, mode):
+        self.chooser_mode = mode
+        self.chooser_selected = set()
+        self.chooser_active = None
+        self.chooser_offset = 0
+        parent = common_parent(self.files)
+        start = parent if parent and parent.is_dir() else pathlib.Path.home()
+        self._navigate_chooser(start)
+        self.chooser_focus = "path"
+        self.focus = "chooser_path"
+
+    def _navigate_chooser(self, directory):
+        try:
+            path = pathlib.Path(directory).expanduser().resolve()
+            if not path.is_dir():
+                self.chooser_status = f"Not a folder: {path}"
+                return
+            entries = []
+            for entry in path.iterdir():
+                if entry.is_dir():
+                    entries.append(entry)
+                elif self.chooser_mode == "files" and entry.is_file():
+                    entries.append(entry)
+            self.chooser_entries = sorted(
+                entries, key=lambda item: (not item.is_dir(), item.name.casefold())
+            )
+        except (OSError, RuntimeError) as exc:
+            self.chooser_status = f"Could not list folder: {exc}"
+            return
+        self.chooser_directory = path
+        self.chooser_path_field.set_text(str(path))
+        self.chooser_active = None
+        self.chooser_offset = 0
+        self.chooser_focus = "list"
+        self.focus = "list"
+        self.chooser_status = f"{len(self.chooser_entries)} item(s)"
+
+    def _accept_chooser(self):
+        selected = [
+            path.resolve()
+            for path in sorted(self.chooser_selected, key=lambda item: str(item).casefold())
+            if path.exists()
+        ]
+        if not selected:
+            self.chooser_status = "Select at least one path first."
+            return
+        self.files = list(dict.fromkeys(selected))
+        self.auto_close = False
+        self.chooser_mode = None
+        self._load_existing_state()
+
+    def _field(self, cr, x, y, width, height, field, name, changed=False):
+        cr.rectangle(x, y, width, height)
+        cr.set_source_rgb(1, 1, 1)
+        cr.fill_preserve()
+        cr.set_source_rgb(0.2, 0.42, 0.68) if self.focus == name else cr.set_source_rgb(0.68, 0.70, 0.72)
+        cr.set_line_width(2 if self.focus == name else 1)
+        cr.stroke()
+        visible_chars = max(1, int(width / 8))
+        start = max(0, min(field.cursor - visible_chars + 1, len(field.text) - visible_chars))
+        shown = field.text[start:start + visible_chars]
+        draw_text(cr, x + 8, y + 22, shown, 13, (0.12, 0.13, 0.15) if not changed else (0.12, 0.3, 0.52))
+        if self.focus == name:
+            cursor_column = max(0, min(len(shown), field.cursor - start))
+            cursor_x = x + 8 + cr.text_extents(shown[:cursor_column]).x_advance
+            cr.save()
+            cr.rectangle(x + 2, y + 2, width - 4, height - 4)
+            cr.clip()
+            cr.set_source_rgb(0.12, 0.36, 0.66)
+            cr.set_line_width(1)
+            cr.move_to(cursor_x, y + 8)
+            cr.line_to(cursor_x, y + height - 8)
+            cr.stroke()
+            cr.restore()
+
+    def _load_existing_state(self):
+        if not self.files:
+            return
+        try:
+            perms = [stat_perms(path) for path in self.files]
+            owner, group = detect_owner_group(self.files)
+        except (OSError, KeyError) as exc:
+            self.status = f"Could not read selected path metadata: {exc}"
+            return
+        for perm in "rwx":
+            for who in "ugo":
+                vals = [item[perm][who] for item in perms]
+                self.permissions[perm][who] = (
+                    vals[0] if all(value == vals[0] for value in vals) else None
+                )
+        self.owner_initial, self.group_initial = owner, group
+        self.owner_field.set_text(owner or "")
+        self.group_field.set_text(group or "")
+        self.status = f"{len(self.files)} path(s) selected."
+
+    def _add_path(self):
+        if not self.path_field.text.strip():
+            return
+        path = pathlib.Path(self.path_field.text.strip()).expanduser().resolve()
+        if not path.exists():
+            self.status = f"Path does not exist: {path}"
+            return
+        if path not in self.files:
+            self.files.append(path)
+        self.auto_close = False
+        self.path_field.set_text("")
+        self._load_existing_state()
+
+    def _apply(self):
+        if not self.files:
+            self.status = "Select at least one path before applying changes."
+            return
+        owner = self.owner_field.text.strip()
+        group = self.group_field.text.strip()
+        owner_changed = owner != (self.owner_initial or "")
+        group_changed = group != (self.group_initial or "")
+        if owner_changed and owner:
+            pwd.getpwnam(owner)
+        if group_changed and group:
+            grp.getgrnam(group)
+        chown_target = (owner if owner_changed and owner else "")
+        if group_changed and group:
+            chown_target += f":{group}"
+
+        flags = [
+            f"{who}{'+' if state else '-'}{perm}"
+            for perm in "rwx"
+            for who, state in self.permissions[perm].items()
+            if state is not None
+        ]
+        chmod_target = ",".join(flags)
+        owned, foreign = split_by_ownership(self.files)
+        recursive = ["-R"] if self.recursive else []
+        commands = []
+
+        if owned and chown_target:
+            foreign.extend(owned)
+            owned = []
+        if owned and chmod_target:
+            commands.append(["chmod", *recursive, chmod_target, *(str(p) for p in owned)])
+        if foreign and chown_target and chmod_target:
+            script = (
+                'CHOWN_TGT="$1"; CHMOD_TGT="$2"; shift 2; '
+                f'chown {"-R " if self.recursive else ""}"$CHOWN_TGT" "$@" && '
+                f'chmod {"-R " if self.recursive else ""}"$CHMOD_TGT" "$@"'
+            )
+            commands.append([
+                "pkexec", "sh", "-c", script, "_", chown_target, chmod_target,
+                *(str(path) for path in foreign),
+            ])
+        elif foreign and chown_target:
+            commands.append(["pkexec", "chown", *recursive, chown_target, *(str(p) for p in foreign)])
+        elif foreign and chmod_target:
+            commands.append(["pkexec", "chmod", *recursive, chmod_target, *(str(p) for p in foreign)])
+
+        try:
+            for command in commands:
+                result = subprocess.run(command, text=True, capture_output=True, check=False)
+                if result.returncode:
+                    detail = result.stderr.strip() or result.stdout.strip() or f"Exit code {result.returncode}"
+                    self.status = f"Command failed: {detail}"
+                    return
+        except OSError as exc:
+            self.status = f"Could not start permission command: {exc}"
+            return
+        self.status = "Permissions updated."
+        if self.auto_close:
+            self.close_requested = True
+        else:
+            self._load_existing_state()
+
+    def handle_click(self, x, y, button):
+        if button != 1:
+            return
+        width, height = self.width, self.height
+        if self.account_mode:
+            geometry = self._account_geometry(width, height)
+            for name in ("cancel", "select"):
+                bx, by, button_width, button_height = geometry[name]
+                if bx <= x <= bx + button_width and by <= y <= by + button_height:
+                    if name == "cancel":
+                        self._close_account_chooser()
+                    else:
+                        self._accept_account_selection()
+                    return
+            list_x, list_y, list_width, list_height = geometry["list"]
+            scrollbar_x, track_y, scrollbar_width, track_height = self._account_scrollbar()
+            if (
+                scrollbar_x <= x <= scrollbar_x + scrollbar_width
+                and track_y <= y < track_y + track_height
+            ):
+                thumb = scrollbar_thumb(
+                    track_y, track_height, len(self.account_entries),
+                    self._account_visible(), self.account_offset,
+                )
+                if thumb is not None:
+                    thumb_y, thumb_height = thumb
+                    self.account_scroll_drag = True
+                    if thumb_y <= y <= thumb_y + thumb_height:
+                        self.account_scroll_grab = y - thumb_y
+                    else:
+                        self.account_scroll_grab = thumb_height / 2
+                        old_offset = self.account_offset
+                        self._set_account_offset_from_pointer(y)
+                        if self.account_offset != old_offset:
+                            return self._account_list_damage()
+                return []
+            if list_x <= x <= list_x + list_width and list_y <= y <= list_y + list_height:
+                row = int((y - list_y - 1) // 28)
+                index = self.account_offset + row
+                if 0 <= row < self._account_visible() and index < len(self.account_entries):
+                    self.account_index = index
+                    return self._account_list_damage()
+            return []
+        if self.chooser_mode:
+            geometry = self._chooser_geometry(width, height)
+            path_x, path_y, path_width, path_height = geometry["path"]
+            if path_x <= x <= path_x + path_width and path_y <= y <= path_y + path_height:
+                self.chooser_focus = "path"
+                self.focus = "chooser_path"
+                return
+            up_x, up_y, up_width, up_height = geometry["up"]
+            if up_x <= x <= up_x + up_width and up_y <= y <= up_y + up_height:
+                self._navigate_chooser(self.chooser_directory.parent)
+                return
+            go_x, go_y, go_width, go_height = geometry["go"]
+            if go_x <= x <= go_x + go_width and go_y <= y <= go_y + go_height:
+                self._navigate_chooser(self.chooser_path_field.text)
+                return
+            list_x, list_y, list_width, list_height = geometry["list"]
+            if list_x <= x <= list_x + list_width and list_y <= y <= list_y + list_height:
+                row = int((y - list_y - 1) // 25)
+                visible = max(1, int((list_height - 2) / 25))
+                index = self.chooser_offset + row
+                if 0 <= row < visible and 0 <= index < len(self.chooser_entries):
+                    path = self.chooser_entries[index]
+                    self.chooser_active = path
+                    if self.chooser_mode == "files" and path.is_file():
+                        if path in self.chooser_selected:
+                            self.chooser_selected.remove(path)
+                        else:
+                            self.chooser_selected.add(path)
+                    elif self.chooser_mode == "folders" and path.is_dir():
+                        if path in self.chooser_selected:
+                            self.chooser_selected.remove(path)
+                        else:
+                            self.chooser_selected.add(path)
+                    self.chooser_status = f"{len(self.chooser_selected)} item(s) selected."
+                self.chooser_focus = "list"
+                self.focus = "path"
+                return
+            for name in ("open", "current", "cancel", "accept"):
+                bx, by, button_width, button_height = geometry[name]
+                if bx <= x <= bx + button_width and by <= y <= by + button_height:
+                    if name == "open":
+                        if self.chooser_active and self.chooser_active.is_dir():
+                            self._navigate_chooser(self.chooser_active)
+                        else:
+                            self.chooser_status = "Select a folder to open."
+                    elif name == "current" and self.chooser_mode == "folders":
+                        if self.chooser_directory in self.chooser_selected:
+                            self.chooser_selected.remove(self.chooser_directory)
+                        else:
+                            self.chooser_selected.add(self.chooser_directory)
+                        self.chooser_status = f"{len(self.chooser_selected)} folder(s) selected."
+                    elif name == "cancel":
+                        self.chooser_mode = None
+                    else:
+                        self._accept_chooser()
+                    return
+            return
+        if 20 <= y <= 106:
+            self.focus = "path"
+            if y >= 72 and x >= width - 100:
+                try:
+                    self._add_path()
+                except OSError as exc:
+                    self.status = f"Could not add path: {exc}"
+            return
+        if 116 <= y <= 146:
+            if x < 160:
+                self._open_chooser("files")
+            elif x < 330:
+                self._open_chooser("folders")
+            return
+        if 257 <= y <= 291:
+            field_width = (width - 54) / 2
+            group_x = width / 2 + 8
+            if x < width / 2:
+                if x >= 20 + field_width - 56:
+                    self._open_account_chooser("owner")
+                else:
+                    self.focus = "owner"
+            elif x >= group_x + field_width - 56:
+                self._open_account_chooser("group")
+            else:
+                self.focus = "group"
+            return
+        for row, perm in enumerate("rwx"):
+            check_y = 341 + row * 42
+            if check_y <= y <= check_y + 22:
+                for col, who in enumerate("ugo"):
+                    check_x = 230 + col * 88
+                    if check_x <= x <= check_x + 22:
+                        old = self.permissions[perm][who]
+                        self.permissions[perm][who] = True if old is None else not old
+                return
+        if 453 <= y <= 471 and x <= 40:
+            self.recursive = not self.recursive
+            return
+        if y >= height - 45:
+            if x < 100:
+                self.files.clear()
+                self.permissions = {perm: {who: None for who in "ugo"} for perm in "rwx"}
+                self.owner_field.set_text("")
+                self.group_field.set_text("")
+                self.owner_initial = self.group_initial = None
+                self.status = "Selection cleared."
+            elif x < 200:
+                parent = common_parent(self.files)
+                if parent:
+                    try:
+                        subprocess.run(["xdg-open", str(parent)], check=True)
+                    except (OSError, subprocess.CalledProcessError) as exc:
+                        self.status = f"Could not open file manager: {exc}"
+            elif x >= width - 198 and x < width - 110:
+                self.close_requested = True
+            elif x >= width - 106:
+                try:
+                    self._apply()
+                except (KeyError, ValueError) as exc:
+                    self.status = f"Invalid owner or group: {exc}"
+
+    def handle_key(self, keysym, text, modifiers=0):
+        if self.account_mode:
+            if keysym == KEY_ESCAPE:
+                self._close_account_chooser()
+            elif keysym == KEY_RETURN:
+                self._accept_account_selection()
+            elif keysym in (
+                KEY_UP, KEY_DOWN, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_HOME, KEY_END,
+            ) and self.account_entries:
+                visible = self._account_visible()
+                step = visible if keysym in (KEY_PAGE_UP, KEY_PAGE_DOWN) else 1
+                if keysym == KEY_HOME:
+                    index = 0
+                elif keysym == KEY_END:
+                    index = len(self.account_entries) - 1
+                else:
+                    current = self.account_index
+                    if current < 0:
+                        current = -1 if keysym in (KEY_DOWN, KEY_PAGE_DOWN) else len(self.account_entries)
+                    offset = step if keysym in (KEY_DOWN, KEY_PAGE_DOWN) else -step
+                    index = min(max(0, current + offset), len(self.account_entries) - 1)
+                self.account_index = index
+                if index < self.account_offset:
+                    self.account_offset = index
+                elif index >= self.account_offset + visible:
+                    self.account_offset = index - visible + 1
+                return self._account_list_damage()
+            return []
+        if self.chooser_mode:
+            if keysym == KEY_ESCAPE:
+                self.chooser_mode = None
+            elif keysym == KEY_TAB:
+                self.chooser_focus = "list" if self.chooser_focus == "path" else "path"
+                self.focus = "chooser_path" if self.chooser_focus == "path" else "list"
+            elif self.chooser_focus == "path":
+                self.chooser_path_field.handle_key(keysym, text, modifiers)
+                if keysym == KEY_RETURN:
+                    self._navigate_chooser(self.chooser_path_field.text)
+            elif keysym in (KEY_UP, KEY_DOWN) and self.chooser_entries:
+                paths = self.chooser_entries
+                try:
+                    index = paths.index(self.chooser_active)
+                except ValueError:
+                    index = -1 if keysym == KEY_DOWN else len(paths)
+                index = max(0, min(len(paths) - 1, index + (1 if keysym == KEY_DOWN else -1)))
+                self.chooser_active = paths[index]
+                list_height = self._chooser_geometry(self.width, self.height)["list"][3]
+                visible = max(1, int((list_height - 2) / 25))
+                if index < self.chooser_offset:
+                    self.chooser_offset = index
+                elif index >= self.chooser_offset + visible:
+                    self.chooser_offset = index - visible + 1
+            elif text == " " and self.chooser_active:
+                path = self.chooser_active
+                selectable = (
+                    path.is_file() if self.chooser_mode == "files" else path.is_dir()
+                )
+                if selectable:
+                    if path in self.chooser_selected:
+                        self.chooser_selected.remove(path)
+                    else:
+                        self.chooser_selected.add(path)
+                    self.chooser_status = f"{len(self.chooser_selected)} item(s) selected."
+            elif keysym == KEY_RETURN and self.chooser_active and self.chooser_active.is_dir():
+                self._navigate_chooser(self.chooser_active)
+            return
+        fields = {"path": self.path_field, "owner": self.owner_field, "group": self.group_field}
+        if keysym == KEY_TAB:
+            order = ("path", "owner", "group")
+            self.focus = order[(order.index(self.focus) + 1) % len(order)]
+            return
+        field = fields[self.focus]
+        handled = field.handle_key(keysym, text, modifiers)
+        if keysym == KEY_RETURN:
+            if self.focus == "path":
+                try:
+                    self._add_path()
+                except OSError as exc:
+                    self.status = f"Could not add path: {exc}"
+            elif self.focus == "owner":
+                self.focus = "group"
+        elif handled and self.focus in ("owner", "group"):
+            self.status = "Ownership changes are applied only after clicking Apply."
+
+    def handle_scroll(self, direction, _x=None, _y=None):
+        if self.account_mode:
+            old_offset = self.account_offset
+            self.account_offset = max(
+                0,
+                min(
+                    max(0, len(self.account_entries) - self._account_visible()),
+                    self.account_offset + direction,
+                ),
+            )
+            return self._account_list_damage() if self.account_offset != old_offset else []
+        if not self.chooser_mode:
+            return
+        list_height = self._chooser_geometry(self.width, self.height)["list"][3]
+        visible = max(1, int((list_height - 2) / 25))
+        self.chooser_offset = max(
+            0, min(max(0, len(self.chooser_entries) - visible), self.chooser_offset + direction)
+        )
+
+    def handle_motion(self, _x, y):
+        if not self.account_mode or not self.account_scroll_drag:
+            return []
+        old_offset = self.account_offset
+        self._set_account_offset_from_pointer(y)
+        return self._account_list_damage() if self.account_offset != old_offset else []
+
+    def handle_button_release(self, _button):
+        self.account_scroll_drag = False
+        return []
+
+
+# ---------- main ----------
+
+def main():
+    return run_window(PermCtl, "Permissions", 760, 550)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

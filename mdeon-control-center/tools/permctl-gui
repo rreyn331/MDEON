@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, Gio, Gdk
+
+import pathlib
+import stat
+import subprocess
+import pwd
+import grp
+import sys
+import os
+
+APP_ID = "io.github.permctl.gui"
+
+
+# ---------- helpers ----------
+
+def list_users():
+    return sorted({u.pw_name for u in pwd.getpwall()})
+
+
+def list_groups():
+    return sorted({g.gr_name for g in grp.getgrall()})
+
+
+def stat_perms(path):
+    m = path.stat().st_mode
+    return {
+        "r": {
+            "u": bool(m & stat.S_IRUSR),
+            "g": bool(m & stat.S_IRGRP),
+            "o": bool(m & stat.S_IROTH),
+        },
+        "w": {
+            "u": bool(m & stat.S_IWUSR),
+            "g": bool(m & stat.S_IWGRP),
+            "o": bool(m & stat.S_IWOTH),
+        },
+        "x": {
+            "u": bool(m & stat.S_IXUSR),
+            "g": bool(m & stat.S_IXGRP),
+            "o": bool(m & stat.S_IXOTH),
+        },
+    }
+
+
+def detect_owner_group(paths):
+    owners, groups = set(), set()
+    for p in paths:
+        st = p.stat()
+        owners.add(pwd.getpwuid(st.st_uid).pw_name)
+        groups.add(grp.getgrgid(st.st_gid).gr_name)
+
+    return (
+        owners.pop() if len(owners) == 1 else None,
+        groups.pop() if len(groups) == 1 else None,
+    )
+
+
+def common_parent(paths):
+    if not paths:
+        return None
+    parents = {p.parent for p in paths}
+    return parents.pop() if len(parents) == 1 else paths[0].parent
+
+
+def split_by_ownership(paths):
+    uid = os.getuid()
+    owned, foreign = [], []
+
+    for p in paths:
+        try:
+            if p.stat().st_uid == uid:
+                owned.append(p)
+            else:
+                foreign.append(p)
+        except Exception:
+            foreign.append(p)
+
+    return owned, foreign
+
+
+# ---------- app ----------
+
+class PermCtl(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.files = []
+        self.auto_close = len(sys.argv) > 1
+
+        # Track manual ownership changes to prevent accidental mass-overwrites.
+        self.loading_state = False
+        self.owner_changed = False
+        self.group_changed = False
+
+    def do_activate(self):
+        self._build_ui()
+        self._load_cli_files()
+        if self.files:
+            self._load_existing_state()
+        self._update_sensitivity()
+        self.win.present()
+
+    # ---------- loading ----------
+
+    def _load_cli_files(self):
+        for arg in sys.argv[1:]:
+            p = pathlib.Path(arg).resolve()
+            if p.exists():
+                self.files.append(p)
+
+    # ---------- UI ----------
+
+    def _build_ui(self):
+        self.win = Gtk.ApplicationWindow(application=self)
+        self.win.set_title("Permissions")
+        self.win.set_default_size(560, 260)
+
+        # Accept dragged local files and folders.
+        drop_target = Gtk.DropTarget.new(
+            Gdk.FileList.__gtype__,
+            Gdk.DragAction.COPY,
+        )
+        drop_target.connect("drop", self.on_drop)
+        self.win.add_controller(drop_target)
+
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.win.set_child(vbox)
+
+        grid = Gtk.Grid(
+            column_spacing=10,
+            row_spacing=6,
+            margin_top=12,
+            margin_bottom=12,
+            margin_start=12,
+            margin_end=12,
+        )
+
+        self.user_dd = Gtk.DropDown(
+            model=Gtk.StringList.new(list_users()),
+            enable_search=True,
+        )
+        self.group_dd = Gtk.DropDown(
+            model=Gtk.StringList.new(list_groups()),
+            enable_search=True,
+        )
+
+        # GTK4 requires an expression to know which string to search.
+        search_expression = Gtk.PropertyExpression.new(
+            Gtk.StringObject, None, "string"
+        )
+        self.user_dd.set_expression(search_expression)
+        self.group_dd.set_expression(search_expression)
+
+        self.user_dd.connect("notify::selected", self.on_owner_interaction)
+        self.group_dd.connect("notify::selected", self.on_group_interaction)
+
+        grid.attach(Gtk.Label(label="Owner", xalign=0), 0, 0, 1, 1)
+        grid.attach(self.user_dd, 1, 0, 3, 1)
+        grid.attach(Gtk.Label(label="Group", xalign=0), 0, 1, 1, 1)
+        grid.attach(self.group_dd, 1, 1, 3, 1)
+
+        grid.attach(Gtk.Label(label=""), 0, 3, 1, 1)
+        grid.attach(Gtk.Label(label="Owner"), 1, 3, 1, 1)
+        grid.attach(Gtk.Label(label="Group"), 2, 3, 1, 1)
+        grid.attach(Gtk.Label(label="Others"), 3, 3, 1, 1)
+
+        self.checks = {}
+        for r, perm in enumerate(("r", "w", "x"), start=4):
+            grid.attach(
+                Gtk.Label(
+                    label=("Read", "Write", "Execute")[r - 4],
+                    xalign=0,
+                ),
+                0,
+                r,
+                1,
+                1,
+            )
+            self.checks[perm] = {}
+            for c, who in enumerate(("u", "g", "o"), start=1):
+                cb = Gtk.CheckButton()
+                self.checks[perm][who] = cb
+                grid.attach(cb, c, r, 1, 1)
+
+        self.recursive_cb = Gtk.CheckButton(label="Apply recursively")
+        grid.attach(self.recursive_cb, 0, r + 1, 4, 1)
+
+        vbox.append(grid)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_halign(Gtk.Align.END)
+
+        self.select_files_btn = Gtk.Button(label="Select files…")
+        self.select_folders_btn = Gtk.Button(label="Select folders…")
+        self.show_btn = Gtk.Button(label="Show")
+        self.apply_btn = Gtk.Button(label="Apply")
+        cancel = Gtk.Button(label="Cancel")
+
+        self.select_files_btn.connect(
+            "clicked",
+            lambda *_: self.choose_paths(
+                Gtk.FileChooserAction.OPEN,
+                "Select files",
+            ),
+        )
+        self.select_folders_btn.connect(
+            "clicked",
+            lambda *_: self.choose_paths(
+                Gtk.FileChooserAction.SELECT_FOLDER,
+                "Select folders",
+            ),
+        )
+        self.show_btn.connect("clicked", self.show_in_file_manager)
+        self.apply_btn.connect("clicked", self.on_apply)
+        cancel.connect("clicked", lambda *_: self.win.close())
+
+        for button in (
+            self.select_files_btn,
+            self.select_folders_btn,
+            self.show_btn,
+            cancel,
+            self.apply_btn,
+        ):
+            box.append(button)
+
+        vbox.append(box)
+
+    def on_owner_interaction(self, *args):
+        if not self.loading_state:
+            self.owner_changed = True
+
+    def on_group_interaction(self, *args):
+        if not self.loading_state:
+            self.group_changed = True
+
+    # ---------- selection ----------
+
+    def choose_paths(self, action, title):
+        chooser = Gtk.FileChooserNative.new(
+            title,
+            self.win,
+            action,
+            "Select",
+            "Cancel",
+        )
+        chooser.set_select_multiple(True)
+
+        def on_response(dialog, response):
+            if response == Gtk.ResponseType.ACCEPT:
+                model = dialog.get_files()
+                paths = []
+
+                for i in range(model.get_n_items()):
+                    path = model.get_item(i).get_path()
+                    if path:
+                        paths.append(pathlib.Path(path).resolve())
+
+                self._replace_files(paths)
+
+            dialog.hide()
+
+        chooser.connect("response", on_response)
+        chooser.show()
+
+    def on_drop(self, _target, value, _x, _y):
+        paths = []
+
+        for file in value.get_files():
+            path = file.get_path()
+            if path:
+                paths.append(pathlib.Path(path).resolve())
+
+        # Add dropped items to the current selection.
+        self._replace_files(self.files + paths)
+        return bool(paths)
+
+    def _replace_files(self, paths):
+        # Keep existing paths and remove duplicates while preserving order.
+        self.files = list(dict.fromkeys(p for p in paths if p.exists()))
+
+        if self.files:
+            self.auto_close = False
+            self._load_existing_state()
+
+        self._update_sensitivity()
+
+    # ---------- state ----------
+
+    def _update_sensitivity(self):
+        active = bool(self.files)
+
+        # Selection buttons stay available even when there are no selected paths.
+        self.select_files_btn.set_sensitive(True)
+        self.select_folders_btn.set_sensitive(True)
+
+        for perm in self.checks.values():
+            for cb in perm.values():
+                cb.set_sensitive(active)
+
+        self.user_dd.set_sensitive(active)
+        self.group_dd.set_sensitive(active)
+        self.recursive_cb.set_sensitive(active)
+        self.show_btn.set_sensitive(active)
+        self.apply_btn.set_sensitive(active)
+
+    def _load_existing_state(self):
+        if not self.files:
+            return
+
+        self.loading_state = True
+
+        for perm in self.checks.values():
+            for cb in perm.values():
+                cb.set_active(False)
+                cb.set_inconsistent(False)
+
+        perms = [stat_perms(p) for p in self.files]
+        for perm in ("r", "w", "x"):
+            for who in ("u", "g", "o"):
+                vals = [p[perm][who] for p in perms]
+                cb = self.checks[perm][who]
+                if all(vals):
+                    cb.set_active(True)
+                elif any(vals):
+                    cb.set_inconsistent(True)
+
+        owner, group = detect_owner_group(self.files)
+        self._select_dd(self.user_dd, owner)
+        self._select_dd(self.group_dd, group)
+
+        self.loading_state = False
+        self.owner_changed = False
+        self.group_changed = False
+
+    def _select_dd(self, dd, value):
+        if not value:
+            return
+
+        model = dd.get_model()
+        for i in range(model.get_n_items()):
+            if model.get_item(i).get_string() == value:
+                dd.set_selected(i)
+                break
+
+    # ---------- show ----------
+
+    def show_in_file_manager(self, *_):
+        parent = common_parent(self.files)
+        if not parent:
+            return
+
+        Gio.AppInfo.launch_default_for_uri(
+            Gio.File.new_for_path(str(parent)).get_uri(),
+            None,
+        )
+
+    # ---------- apply ----------
+
+    def on_apply(self, *_):
+        # 1. Determine ownership changes.
+        chown_target = ""
+        if self.owner_changed or self.group_changed:
+            u_item = self.user_dd.get_selected_item()
+            g_item = self.group_dd.get_selected_item()
+            u_str = u_item.get_string() if u_item else ""
+            g_str = g_item.get_string() if g_item else ""
+
+            if self.owner_changed and u_str:
+                chown_target += u_str
+            if self.group_changed and g_str:
+                chown_target += f":{g_str}"
+
+        # 2. Determine permission changes.
+        flags = []
+        for perm in ("r", "w", "x"):
+            for who in ("u", "g", "o"):
+                cb = self.checks[perm][who]
+                if cb.get_inconsistent():
+                    continue
+                sign = "+" if cb.get_active() else "-"
+                flags.append(f"{who}{sign}{perm}")
+
+        chmod_target = ",".join(flags)
+
+        # 3. Execution logic.
+        owned, foreign = split_by_ownership(self.files)
+        recursive_flag = "-R" if self.recursive_cb.get_active() else ""
+
+        # Apply to files we already own (no pkexec needed).
+        if owned:
+            if chown_target:
+                # Changing ownership usually requires root, so route these
+                # through pkexec.
+                foreign.extend(owned)
+                owned = []
+            elif chmod_target:
+                cmd = ["chmod"]
+                if recursive_flag:
+                    cmd.append(recursive_flag)
+                cmd.append(chmod_target)
+                subprocess.run(cmd + [str(f) for f in owned])
+
+        # Apply to files we don't own (requires pkexec).
+        if foreign:
+            # If both chown and chmod are needed, combine them to avoid
+            # prompting for authentication twice.
+            if chown_target and chmod_target:
+                script = """
+                CHOWN_TGT="$1"
+                CHMOD_TGT="$2"
+                shift 2
+                chown "$@" "$CHOWN_TGT"
+                """
+                # Use the POSIX shell script below to run chown and chmod on
+                # the selected paths.
+                script = f"""
+                CHOWN_TGT="$1"
+                CHMOD_TGT="$2"
+                shift 2
+                chown {recursive_flag} "$CHOWN_TGT" "$@"
+                chmod {recursive_flag} "$CHMOD_TGT" "$@"
+                """
+                cmd = [
+                    "pkexec",
+                    "sh",
+                    "-c",
+                    script,
+                    "_",
+                    chown_target,
+                    chmod_target,
+                ]
+                subprocess.run(cmd + [str(f) for f in foreign])
+
+            # If only chown is needed.
+            elif chown_target:
+                cmd = ["pkexec", "chown"]
+                if recursive_flag:
+                    cmd.append(recursive_flag)
+                cmd.append(chown_target)
+                subprocess.run(cmd + [str(f) for f in foreign])
+
+            # If only chmod is needed.
+            elif chmod_target:
+                cmd = ["pkexec", "chmod"]
+                if recursive_flag:
+                    cmd.append(recursive_flag)
+                cmd.append(chmod_target)
+                subprocess.run(cmd + [str(f) for f in foreign])
+
+        # 4. Handle window closing.
+        if self.auto_close:
+            self.win.close()
+        else:
+            self._load_existing_state()
+
+
+# ---------- main ----------
+
+def main():
+    app = PermCtl()
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

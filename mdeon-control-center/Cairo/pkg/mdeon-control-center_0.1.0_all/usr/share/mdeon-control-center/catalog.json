@@ -1,0 +1,183 @@
+{
+  "categories": [
+    {
+      "name": "Personal",
+      "icon": "user-info",
+      "items": [
+        {
+          "name": "AppImageLauncher",
+          "icon": "AppImageLauncher",
+          "command": "appimagelauncher.desktop"
+        },
+        {
+          "name": "AppImageLauncher Settings",
+          "icon": "AppImageLauncher",
+          "command": "appimagelaunchersettings.desktop"
+        },
+        {
+          "name": "Appearance",
+          "icon": "org.xfce.settings.appearance",
+          "command": "xfce-ui-settings.desktop"
+        },
+        {
+          "name": "Bash Config",
+          "icon": "preferences-system",
+          "command": "bashrc-config.desktop"
+        },
+        {
+          "name": "Rofi Theme Selector",
+          "icon": "rofi",
+          "command": "rofi-theme-selector.desktop"
+        },
+        {
+          "name": "Default Applications",
+          "icon": "org.xfce.settings.default-applications",
+          "command": "xfce4-mime-settings.desktop"
+        },
+        {
+          "name": "TUI MIME Editor",
+          "icon": "quickopen-file",
+          "command": "tui-mime.desktop"
+        }
+      ]
+    },
+    {
+      "name": "Administration",
+      "icon": "system-config-users",
+      "items": [
+        {
+          "name": "Chroot Rescue Scan",
+          "icon": "rescuetime-mx",
+          "command": "chroot-rescue-scan.desktop"
+        },
+        {
+          "name": "Desktop File Doctor",
+          "icon": "applications-system",
+          "command": "desktop-file-doctor"
+        },
+        {
+          "name": "Permissions",
+          "icon": "security-high",
+          "command": "permctl-gui"
+        },
+        {
+          "name": "Session Item Editor",
+          "icon": "preferences-system",
+          "command": "session-item-editor"
+        }
+      ]
+    },
+    {
+      "name": "Connectivity",
+      "icon": "network-workgroup",
+      "items": [
+        {
+          "name": "Network Connections",
+          "icon": "preferences-system-network",
+          "command": "nm-connection-editor.desktop"
+        },
+        {
+          "name": "Wi-Fi",
+          "icon": "network-wireless",
+          "command": "gnome-wifi-panel.desktop"
+        },
+        {
+          "name": "Bluetooth",
+          "icon": "bluetooth",
+          "command": "blueman-manager.desktop"
+        },
+        {
+          "name": "Bluetooth Adapters",
+          "icon": "bluetooth",
+          "command": "blueman-adapters.desktop"
+        },
+        {
+          "name": "Avahi Zeroconf Browser",
+          "icon": "network-wired",
+          "command": "avahi-discover.desktop"
+        },
+        {
+          "name": "MX Samba Config",
+          "icon": "mx-samba-config",
+          "command": "mx-samba-config.desktop"
+        },
+        {
+          "name": "Network Sharing",
+          "icon": "preferences-system-sharing",
+          "command": "gnome-sharing-panel.desktop"
+        },
+        {
+          "name": "Ports Info",
+          "icon": "ports-info",
+          "command": "ports-info.desktop"
+        },
+        {
+          "name": "Network Tools",
+          "icon": "gnome-nettool",
+          "command": "gnome-nettool.desktop"
+        }
+      ]
+    },
+    {
+      "name": "Hardware",
+      "icon": "preferences-system",
+      "items": [
+        {
+          "name": "Disk",
+          "icon": "org.gnome.DiskUtility",
+          "command": "org.gnome.DiskUtility.desktop"
+        },
+        {
+          "name": "GParted",
+          "icon": "gparted",
+          "command": "gparted.desktop"
+        },
+        {
+          "name": "Hardinfo2",
+          "icon": "hardinfo",
+          "command": "hardinfo2.desktop"
+        },
+        {
+          "name": "GNOME Firmware",
+          "icon": "org.gnome.Firmware",
+          "command": "org.gnome.Firmware.desktop"
+        },
+        {
+          "name": "Isenkram",
+          "icon": "isenkram-icon",
+          "command": "isenkramd.desktop"
+        },
+        {
+          "name": "Driver Manager",
+          "icon": "driver-manager",
+          "command": "mintdrivers.desktop"
+        },
+        {
+          "name": "Display Manager",
+          "icon": "preferences-desktop-display",
+          "command": "xfce-display-settings.desktop"
+        },
+        {
+          "name": "Power Manager",
+          "icon": "preferences-system-power",
+          "command": "xfce4-power-manager-settings.desktop"
+        },
+        {
+          "name": "Keyboard",
+          "icon": "preferences-desktop-keyboard",
+          "command": "xfce-keyboard-settings.desktop"
+        },
+        {
+          "name": "Mouse",
+          "icon": "input-mouse",
+          "command": "xfce-mouse-settings.desktop"
+        },
+        {
+          "name": "Volume Control",
+          "icon": "multimedia-volume-control",
+          "command": "org.pulseaudio.pavucontrol.desktop"
+        }
+      ]
+    }
+  ]
+}
