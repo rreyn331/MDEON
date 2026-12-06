@@ -2,7 +2,7 @@
 """
 MDEON Ultra-Lightweight Desktop Settings (Zero-Toolkit Edition)
 - Rendering: Pure PyCairo + Native X11 / Wayland backends (Zero GTK/Qt GUI widgets)
-- Replicates all GTK4 mdeon-settings tabs: Common, X11, Wayland, Autostart, and Tools
+- Provides Common, X11, Wayland, and Tools settings
 - Includes Live Wallpaper Thumbnail Preview and Cairo Color Picker Dialog
 """
 
@@ -23,6 +23,7 @@ from pathlib import Path
 
 import cairo
 from mdeon_cairo_gtk import run_cairo_gtk
+from mdeon_detach import detach_from_terminal
 from mdeon_theme import ThemedContext, prefers_light_scheme
 
 try:
@@ -56,10 +57,6 @@ identify_process()
 # ----------------------------------------------------------------------
 CONF = Path.home() / ".config/mdeon/mdeon.conf"
 DFLT = Path("/etc/mdeon/mdeon.conf.default")
-USER_AUTO = Path.home() / ".config/autostart"
-SYS_AUTO = Path("/etc/xdg/autostart")
-USER_AUTO.mkdir(parents=True, exist_ok=True)
-
 SESSION_TYPE = os.environ.get(
     "XDG_SESSION_TYPE", "wayland" if os.environ.get("WAYLAND_DISPLAY") else "x11"
 ).lower()
@@ -248,45 +245,6 @@ def hex_to_rgb(hex_str, fallback=(0.18, 0.18, 0.18)):
 def rgb_to_hex(r, g, b):
     return f"#{int(round(r * 255)):02X}{int(round(g * 255)):02X}{int(round(b * 255)):02X}"
 
-def shell_clean_exec(value):
-    if not value:
-        return ""
-    return re.sub(r"\s+%[fFuUdDnNickvm]", "", value).strip()
-
-def get_desktop_entry_value(path, key):
-    try:
-        for line in path.read_text(errors="ignore").splitlines():
-            if line.startswith(key + "="):
-                return line.split("=", 1)[1]
-    except Exception:
-        pass
-    return ""
-
-def set_desktop_entry_key(path, key, value):
-    try:
-        lines = path.read_text(errors="ignore").splitlines()
-    except Exception:
-        lines = []
-
-    found = False
-    out = []
-    for line in lines:
-        if line.startswith(key + "="):
-            out.append(f"{key}={value}")
-            found = True
-        else:
-            out.append(line)
-
-    if not found:
-        out.append(f"{key}={value}")
-
-    path.write_text("\n".join(out) + "\n")
-
-def desktop_entry_enabled(path):
-    hidden = get_desktop_entry_value(path, "Hidden").lower()
-    gnome_enabled = get_desktop_entry_value(path, "X-GNOME-Autostart-enabled").lower()
-    return not (hidden == "true" or gnome_enabled == "false")
-
 # ----------------------------------------------------------------------
 # Config Handler
 # ----------------------------------------------------------------------
@@ -316,18 +274,6 @@ AUTOSTART_MANAGER_OPTIONS="--session"
 
 WALLPAPER=""
 FALLBACK_COLOR="#FFB6C1"
-
-VOLUME="pasystray"
-VOLUME_OPTIONS=""
-USE_VOLUME="true"
-
-X11_VOLUME=""
-X11_VOLUME_OPTIONS=""
-X11_USE_VOLUME=""
-
-WAYLAND_VOLUME=""
-WAYLAND_VOLUME_OPTIONS=""
-WAYLAND_USE_VOLUME=""
 
 DESKTOP_MANAGER="mdeon-desktop"
 DESKTOP_MANAGER_OPTIONS=""
@@ -425,7 +371,7 @@ DEBUG_LOG_MAX_FILES="5"
 # Core Settings GUI Controller (Pure PyCairo)
 # ----------------------------------------------------------------------
 class MdeonSettingsCairo:
-    TABS = ["Common", "X11", "Wayland", "Autostart", "Tools"]
+    TABS = ["Common", "X11", "Wayland", "Tools"]
 
     PALETTE_COLORS = [
         "#FFB6C1", "#FF6B6B", "#FA5252", "#E64980",
@@ -440,6 +386,9 @@ class MdeonSettingsCairo:
         self.width = width
         self.height = height
         self.flush_cb = flush_cb
+        self.debug_log_dir = Path(
+            os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
+        ).expanduser() / "mdeon" / "logs"
 
         self.cfg = Config()
         self.active_tab = 0
@@ -470,11 +419,6 @@ class MdeonSettingsCairo:
         self.modal_active = False
         self.modal_temp_color = "#FFB6C1"
 
-        # Autostart list cache
-        self.autostart_query = ""
-        self.autostart_items = []
-        self.refresh_autostart_list()
-
         # UI Hitboxes: List of tuples (x, y, w, h, handler_func, hover_id)
         self.interactive_rects = []
         self.hovered_id = None
@@ -493,16 +437,8 @@ class MdeonSettingsCairo:
     def _init_form_values(self):
         self.form_values = {
             # Common
-            "MDEON_NAME": self.cfg.get("MDEON_NAME", "MDEON"),
             "FALLBACK_TERM": self.cfg.get("FALLBACK_TERM", "x-terminal-emulator"),
-            "AUTOSTART_MODE": self.cfg.get("AUTOSTART_MODE", "sequential"),
-            "AUTOSTART_MANAGER": self.cfg.get("AUTOSTART_MANAGER", "/usr/bin/mdeon-autostart"),
-            "AUTOSTART_MANAGER_OPTIONS": self.cfg.get("AUTOSTART_MANAGER_OPTIONS", "--session"),
             "FALLBACK_COLOR": self.cfg.get("FALLBACK_COLOR", "#FFB6C1"),
-            "VOLUME": self.cfg.get("VOLUME", "pasystray"),
-            "VOLUME_OPTIONS": self.cfg.get("VOLUME_OPTIONS", ""),
-            "USE_VOLUME": self.cfg.get("USE_VOLUME", "true").lower() == "true",
-            "DEBUG_LOG_DIR": self.cfg.get("DEBUG_LOG_DIR", ""),
             "DEBUG_LOG_MAX_FILES": self.cfg.get("DEBUG_LOG_MAX_FILES", "5"),
 
             # X11
@@ -515,10 +451,6 @@ class MdeonSettingsCairo:
             "WINDOW_COMPOSITOR_OPTIONS": self.cfg.get("WINDOW_COMPOSITOR_OPTIONS", ""),
             "X11_DOCK_CMD": self.cfg.get("X11_DOCK_CMD", "mdeon-panel"),
             "X11_DOCK_CMD_OPTIONS": self.cfg.get("X11_DOCK_CMD_OPTIONS", ""),
-            "X11_VOLUME": self.cfg.get("X11_VOLUME", ""),
-            "X11_VOLUME_OPTIONS": self.cfg.get("X11_VOLUME_OPTIONS", ""),
-            "X11_USE_VOLUME": self.cfg.get("X11_USE_VOLUME", "false").lower() == "true",
-            "FLWM_MENU_SCRIPT": self.cfg.get("FLWM_MENU_SCRIPT", "/usr/bin/gen-flwm-menu.sh"),
 
             # Wayland
             "WAYLAND_COMPOSITOR": self.cfg.get("WAYLAND_COMPOSITOR", "labwc"),
@@ -529,10 +461,6 @@ class MdeonSettingsCairo:
             "WAYLAND_USE_DESKTOP_MANAGER": self.cfg.get("WAYLAND_USE_DESKTOP_MANAGER", "true").lower() == "true",
             "WAYLAND_DOCK_CMD": self.cfg.get("WAYLAND_DOCK_CMD", "mdeon-panel"),
             "WAYLAND_DOCK_CMD_OPTIONS": self.cfg.get("WAYLAND_DOCK_CMD_OPTIONS", ""),
-            "WAYLAND_VOLUME": self.cfg.get("WAYLAND_VOLUME", ""),
-            "WAYLAND_VOLUME_OPTIONS": self.cfg.get("WAYLAND_VOLUME_OPTIONS", ""),
-            "WAYLAND_USE_VOLUME": self.cfg.get("WAYLAND_USE_VOLUME", "false").lower() == "true",
-            "MENU_SCRIPT": self.cfg.get("MENU_SCRIPT", "/usr/bin/gen-wayland-menu.sh"),
         }
         self.modal_temp_color = self.form_values["FALLBACK_COLOR"]
 
@@ -725,23 +653,9 @@ class MdeonSettingsCairo:
         reset_log = []
 
         # Common
-        self.cfg.set("MDEON_NAME", self.form_values["MDEON_NAME"])
         self.cfg.set("FALLBACK_TERM", self.form_values["FALLBACK_TERM"])
-        self.cfg.set("AUTOSTART_MODE", self.form_values["AUTOSTART_MODE"])
-        self.set_program_option_pair(
-            "AUTOSTART_MANAGER", "AUTOSTART_MANAGER_OPTIONS",
-            self.form_values["AUTOSTART_MANAGER"], self.form_values["AUTOSTART_MANAGER_OPTIONS"],
-            "autostart-manager", reset_log
-        )
         self.cfg.set("WALLPAPER", self.wp_path or "")
         self.cfg.set("FALLBACK_COLOR", self.form_values["FALLBACK_COLOR"])
-        self.set_program_option_pair(
-            "VOLUME", "VOLUME_OPTIONS",
-            self.form_values["VOLUME"], self.form_values["VOLUME_OPTIONS"],
-            "volume", reset_log
-        )
-        self.cfg.set("USE_VOLUME", "true" if self.form_values["USE_VOLUME"] else "false")
-        self.cfg.set("DEBUG_LOG_DIR", self.form_values["DEBUG_LOG_DIR"])
         self.cfg.set("DEBUG_LOG_MAX_FILES", self.form_values["DEBUG_LOG_MAX_FILES"])
 
         # X11
@@ -766,14 +680,6 @@ class MdeonSettingsCairo:
             self.form_values["X11_DOCK_CMD"], self.form_values["X11_DOCK_CMD_OPTIONS"],
             "x11-dock", reset_log
         )
-        self.set_program_option_pair(
-            "X11_VOLUME", "X11_VOLUME_OPTIONS",
-            self.form_values["X11_VOLUME"], self.form_values["X11_VOLUME_OPTIONS"],
-            "volume", reset_log
-        )
-        self.cfg.set("X11_USE_VOLUME", "true" if self.form_values["X11_USE_VOLUME"] else "false")
-        self.cfg.set("FLWM_MENU_SCRIPT", self.form_values["FLWM_MENU_SCRIPT"])
-
         # Wayland
         self.set_program_option_pair(
             "WAYLAND_COMPOSITOR", "WAYLAND_COMPOSITOR_OPTIONS",
@@ -792,14 +698,6 @@ class MdeonSettingsCairo:
             self.form_values["WAYLAND_DOCK_CMD"], self.form_values["WAYLAND_DOCK_CMD_OPTIONS"],
             "wayland-dock", reset_log
         )
-        self.set_program_option_pair(
-            "WAYLAND_VOLUME", "WAYLAND_VOLUME_OPTIONS",
-            self.form_values["WAYLAND_VOLUME"], self.form_values["WAYLAND_VOLUME_OPTIONS"],
-            "volume", reset_log
-        )
-        self.cfg.set("WAYLAND_USE_VOLUME", "true" if self.form_values["WAYLAND_USE_VOLUME"] else "false")
-        self.cfg.set("MENU_SCRIPT", self.form_values["MENU_SCRIPT"])
-
         self.cfg.save()
         self.apply_wallpaper()
 
@@ -808,46 +706,6 @@ class MdeonSettingsCairo:
         else:
             self.status_msg = "Settings saved successfully."
         self.status_time = time.time()
-        self.redraw()
-
-    def refresh_autostart_list(self):
-        files = {}
-        for directory in [SYS_AUTO, USER_AUTO]:
-            if not directory.exists(): continue
-            for path in directory.glob("*.desktop"):
-                files[path.name] = path
-
-        self.autostart_items = []
-        for name, path in sorted(files.items()):
-            title = get_desktop_entry_value(path, "Name") or name.replace(".desktop", "").replace("-", " ").title()
-            exec_line = shell_clean_exec(get_desktop_entry_value(path, "Exec"))
-            enabled = desktop_entry_enabled(path)
-            self.autostart_items.append({
-                "name": name,
-                "title": title,
-                "exec": exec_line,
-                "path": path,
-                "enabled": enabled
-            })
-
-    def toggle_autostart(self, item):
-        target = USER_AUTO / item["name"]
-        if item["path"] != target:
-            try:
-                shutil.copy(item["path"], target)
-            except Exception:
-                return
-
-        new_state = not item["enabled"]
-        item["enabled"] = new_state
-        if new_state:
-            set_desktop_entry_key(target, "Hidden", "false")
-            set_desktop_entry_key(target, "X-GNOME-Autostart-enabled", "true")
-            set_desktop_entry_key(target, "NoDisplay", "false")
-        else:
-            set_desktop_entry_key(target, "Hidden", "true")
-            set_desktop_entry_key(target, "X-GNOME-Autostart-enabled", "false")
-        self.refresh_autostart_list()
         self.redraw()
 
     # ------------------------------------------------------------------
@@ -861,9 +719,12 @@ class MdeonSettingsCairo:
         self.ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
         self.ctx.close_path()
 
-    def draw_button(self, x, y, w, h, text, callback, btn_id, primary=False):
+    def draw_button(self, x, y, w, h, text, callback, btn_id, primary=False, enabled=True):
         is_hovered = (self.hovered_id == btn_id)
-        if primary:
+        if not enabled:
+            bg = (0.17, 0.17, 0.19)
+            fg = (0.48, 0.48, 0.50)
+        elif primary:
             bg = (0.21, 0.52, 0.89) if not is_hovered else (0.28, 0.60, 0.96)
             fg = (1.0, 1.0, 1.0)
         else:
@@ -874,7 +735,7 @@ class MdeonSettingsCairo:
         self._round_rect(x, y, w, h, 4)
         self.ctx.fill()
 
-        self.ctx.set_source_rgb(0.35, 0.35, 0.38)
+        self.ctx.set_source_rgb(*( (0.26, 0.26, 0.28) if not enabled else (0.35, 0.35, 0.38) ))
         self.ctx.set_line_width(1)
         self._round_rect(x, y, w, h, 4)
         self.ctx.stroke()
@@ -886,7 +747,8 @@ class MdeonSettingsCairo:
         self.ctx.move_to(x + (w - ext.width) / 2, y + (h + ext.height) / 2 - 2)
         self.ctx.show_text(text)
 
-        self.interactive_rects.append((x, y, w, h, callback, btn_id))
+        if enabled:
+            self.interactive_rects.append((x, y, w, h, callback, btn_id))
 
     def draw_entry(self, x, y, w, h, key, entry_id):
         val = str(self.form_values.get(key, ""))
@@ -1026,41 +888,11 @@ class MdeonSettingsCairo:
         self.ctx.show_text("General")
         y += 28
 
-        # Desktop name
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        self.ctx.set_font_size(12)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Desktop name")
-        self.draw_entry(220, y, 320, 26, "MDEON_NAME", "ent_mdeon_name")
-        y += 34
-
         # Fallback terminal
         self.ctx.set_source_rgb(0.8, 0.8, 0.8)
         self.ctx.move_to(30, y + 18)
         self.ctx.show_text("Fallback terminal")
         self.draw_entry(220, y, 320, 26, "FALLBACK_TERM", "ent_fb_term")
-        y += 34
-
-        # Autostart mode
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Autostart mode")
-        self.draw_dropdown(220, y, 320, 26, "AUTOSTART_MODE", ["sequential", "parallel"], "dd_auto_mode")
-        y += 34
-
-        # Autostart manager
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Autostart manager")
-        self.draw_entry(220, y, 320, 26, "AUTOSTART_MANAGER", "ent_auto_mgr")
-        y += 34
-
-        # Autostart options
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Autostart options")
-        self.draw_entry(220, y, 320, 26, "AUTOSTART_MANAGER_OPTIONS", "ent_auto_opt")
         y += 44
 
         # Section Appearance
@@ -1141,25 +973,6 @@ class MdeonSettingsCairo:
         self.draw_button(400, y, 100, 26, "Pick Color", self.open_color_selector, "btn_open_picker")
         y += 48
 
-        # Volume
-        self.ctx.set_source_rgb(0.38, 0.68, 0.93)
-        self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        self.ctx.set_font_size(13)
-        self.ctx.move_to(30, y + 15)
-        self.ctx.show_text("Common Volume Fallback")
-        y += 28
-
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        self.ctx.set_font_size(12)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Volume Control")
-        vol_items = available(["pasystray", "volumeicon", "pnmixer", "none"])
-        self.draw_dropdown(220, y, 220, 26, "VOLUME", vol_items, "dd_com_vol")
-        self.draw_toggle(450, y + 2, "USE_VOLUME", "tog_com_vol")
-        self.draw_entry(500, y, 200, 26, "VOLUME_OPTIONS", "ent_com_vol_opt")
-        y += 44
-
         # Diagnostics
         self.ctx.set_source_rgb(0.38, 0.68, 0.93)
         self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
@@ -1172,8 +985,18 @@ class MdeonSettingsCairo:
         self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
         self.ctx.set_font_size(12)
         self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Debug log dir")
-        self.draw_entry(220, y, 320, 26, "DEBUG_LOG_DIR", "ent_dbg_dir")
+        self.ctx.show_text("Debug log directory")
+        display_log_dir = str(self.debug_log_dir)
+        while self.ctx.text_extents(display_log_dir).width > 470 and len(display_log_dir) > 4:
+            display_log_dir = (
+                "..." + display_log_dir[4:]
+                if display_log_dir.startswith("...")
+                else "..." + display_log_dir[1:]
+            )
+        self.draw_button(
+            220, y, 500, 26, display_log_dir,
+            self.open_debug_log_dir, "btn_open_debug_log_dir"
+        )
         y += 34
 
         self.ctx.set_source_rgb(0.8, 0.8, 0.8)
@@ -1196,14 +1019,11 @@ class MdeonSettingsCairo:
         wm_items = available(["xfwm4", "openbox", "i3", "fluxbox", "icewm", "flwm", "awesome", "none"])
         comp_items = available(["picom", "compton", "xcompmgr", "none"])
         dock_items = available(["mdeon-panel", "tint2", "plank", "polybar", "xfce4-panel", "lxqt-panel", "panel-session-anchor", "none"])
-        vol_items = available(["pasystray", "volumeicon", "pnmixer", "none"])
-
         rows = [
             ("Desktop Manager", "X11_DESKTOP_MANAGER", "X11_DESKTOP_MANAGER_OPTIONS", dm_items, "X11_USE_DESKTOP_MANAGER"),
             ("Window Manager", "WINDOW_MANAGER", "WINDOW_MANAGER_OPTIONS", wm_items, None),
             ("Compositor", "WINDOW_COMPOSITOR", "WINDOW_COMPOSITOR_OPTIONS", comp_items, None),
             ("Dock / Panel", "X11_DOCK_CMD", "X11_DOCK_CMD_OPTIONS", dock_items, None),
-            ("Volume Override", "X11_VOLUME", "X11_VOLUME_OPTIONS", vol_items, "X11_USE_VOLUME"),
         ]
 
         for idx, (label, cmd_k, opt_k, items, toggle_k) in enumerate(rows):
@@ -1221,12 +1041,6 @@ class MdeonSettingsCairo:
                 self.draw_entry(450, y, 310, 26, opt_k, f"ent_x11_opt_{idx}")
             y += 38
 
-        # FLWM Menu Script
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("FLWM menu script")
-        self.draw_entry(220, y, 380, 26, "FLWM_MENU_SCRIPT", "ent_flwm_menu")
-        y += 50
         return y - start_y
 
     def draw_wayland_tab(self, y):
@@ -1241,7 +1055,6 @@ class MdeonSettingsCairo:
         comp_items = available(["labwc", "sway", "wayfire", "hyprland", "hikari", "weston", "river", "kwin_wayland", "mdeon-gnome-shell", "none"])
         dm_items = available(["mdeon-desktop", "waylandminimal-desktop", "pcmanfm-qt", "nemo", "caja", "spacefm", "none"])
         dock_items = available(["mdeon-panel", "waybar", "wf-panel-pi", "sfwbar", "yambar", "nwg-panel", "lavalauncher", "cairo-dock", "crystal-dock", "xfce4-panel", "lxqt-panel", "none"])
-        vol_items = available(["pasystray", "volumeicon", "pnmixer", "none"])
 
         self.ctx.set_source_rgb(0.8, 0.8, 0.8)
         self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
@@ -1273,73 +1086,11 @@ class MdeonSettingsCairo:
         self.draw_entry(450, y, 310, 26, "WAYLAND_DOCK_CMD_OPTIONS", "ent_wl_dock_opt")
         y += 38
 
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Volume Override")
-        self.draw_dropdown(220, y, 220, 26, "WAYLAND_VOLUME", vol_items, "dd_wl_vol")
-        self.draw_toggle(450, y + 2, "WAYLAND_USE_VOLUME", "tog_wl_vol")
-        self.draw_entry(500, y, 260, 26, "WAYLAND_VOLUME_OPTIONS", "ent_wl_vol_opt")
-        y += 38
-
-        self.ctx.set_source_rgb(0.8, 0.8, 0.8)
-        self.ctx.move_to(30, y + 18)
-        self.ctx.show_text("Wayland menu script")
-        self.draw_entry(220, y, 380, 26, "MENU_SCRIPT", "ent_wl_menu")
-        y += 50
         return y - start_y
 
-    def draw_autostart_tab(self, y):
-        start_y = y
-        self.draw_entry(30, y, 400, 28, "autostart_query", "ent_as_search")
-        self.draw_button(440, y, 90, 28, "Refresh", lambda: [self.refresh_autostart_list(), self.redraw()], "btn_as_refresh")
-        self.draw_button(540, y, 160, 28, "Open MDEON Autostart", lambda: run("mdeon-autostart"), "btn_as_open")
-        y += 40
-
-        query = str(self.form_values.get("autostart_query", "")).lower()
-        visible_items = [
-            it for it in self.autostart_items
-            if not query or query in it["name"].lower() or query in it["title"].lower() or query in it["exec"].lower()
-        ]
-
-        for idx, it in enumerate(visible_items):
-            box_y = y
-            self.ctx.set_source_rgb(0.16, 0.16, 0.18)
-            self._round_rect(30, box_y, self.width - 60, 48, 6)
-            self.ctx.fill()
-
-            self.ctx.set_source_rgb(0.24, 0.24, 0.28)
-            self._round_rect(30, box_y, self.width - 60, 48, 6)
-            self.ctx.stroke()
-
-            sw_x, sw_y = 45, box_y + 13
-            self.ctx.set_source_rgb(*( (0.21, 0.52, 0.89) if it["enabled"] else (0.28, 0.28, 0.32) ))
-            self._round_rect(sw_x, sw_y, 42, 22, 11)
-            self.ctx.fill()
-
-            kx = sw_x + 42 - 19 if it["enabled"] else sw_x + 3
-            self.ctx.set_source_rgb(1.0, 1.0, 1.0)
-            self._round_rect(kx, sw_y + 3, 16, 16, 8)
-            self.ctx.fill()
-
-            def make_toggle(item):
-                return lambda: self.toggle_autostart(item)
-            self.interactive_rects.append((sw_x, sw_y, 42, 22, make_toggle(it), f"as_tog_{idx}"))
-
-            self.ctx.set_source_rgb(0.95, 0.95, 0.95)
-            self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            self.ctx.set_font_size(12)
-            self.ctx.move_to(100, box_y + 18)
-            self.ctx.show_text(it["title"])
-
-            self.ctx.set_source_rgb(0.65, 0.65, 0.68)
-            self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-            self.ctx.set_font_size(11)
-            self.ctx.move_to(100, box_y + 36)
-            exec_text = it["exec"] if len(it["exec"]) < 90 else it["exec"][:87] + "..."
-            self.ctx.show_text(exec_text)
-
-            y += 54
-        return y - start_y
+    def open_debug_log_dir(self):
+        self.debug_log_dir.mkdir(parents=True, exist_ok=True)
+        run(f"xdg-open {shlex.quote(str(self.debug_log_dir))}")
 
     def draw_tools_tab(self, y):
         start_y = y
@@ -1347,8 +1098,8 @@ class MdeonSettingsCairo:
             ("MDEON Tools", [
                 ("MDEON Appearance", "mdeon-appearance"),
                 ("MDEON Autostart Manager", "mdeon-autostart"),
-                ("MDEON Autostart Dry Run", "x-terminal-emulator -e mdeon-autostart --dry-run"),
-                ("Reload XDG Autostart Now", "mdeon-autostart --session"),
+                ("MDEON Display Settings", "mdeon-display-settings"),
+                ("MDEON Panel Config", "mdeon-panel-config"),
             ]),
             ("General Desktop Tools", [
                 ("Audio Mixer — pavucontrol", "pavucontrol"),
@@ -1357,24 +1108,24 @@ class MdeonSettingsCairo:
                 ("LXAppearance", "lxappearance"),
                 ("Qt5 Settings", "qt5ct"),
                 ("Qt6 Settings", "qt6ct"),
-                ("mdeon-panel Config", "mdeon-panel-config"),
                 ("Nwg Panel Config", "nwg-panel-config"),
             ]),
-            ("X11 / XFWM Tools", [
+            ("XFWM Tools", [
                 ("XFWM4 Settings", "xfwm4-settings"),
                 ("XFWM4 Tweaks", "xfwm4-tweaks-settings"),
                 ("XFWM4 Workspace Settings", "xfwm4-workspace-settings"),
-                ("XFCE Keyboard Shortcuts", "xfce4-keyboard-settings"),
-                ("XFCE Display Settings", "xfce4-display-settings"),
-                ("ARandR Display Layout", "arandr"),
-            ]),
-            ("Wayland Tools", [
-                ("Display Settings — wdisplays", "wdisplays"),
-                ("Display Settings — nwg-displays", "nwg-displays"),
             ])
         ]
 
         for title, tools in tools_groups:
+            visible_tools = [
+                (idx, label, cmd)
+                for idx, (label, cmd) in enumerate(tools)
+                if has(cmd.split()[0]) or cmd == "mdeon-panel-config"
+            ]
+            if not visible_tools:
+                continue
+
             self.ctx.set_source_rgb(0.38, 0.68, 0.93)
             self.ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
             self.ctx.set_font_size(13)
@@ -1382,17 +1133,18 @@ class MdeonSettingsCairo:
             self.ctx.show_text(title)
             y += 26
 
-            for idx, (label, cmd) in enumerate(tools):
+            for idx, label, cmd in visible_tools:
                 col = idx % 2
                 bx = 30 + col * 370
                 by = y + (idx // 2) * 36
-                exe = cmd.split()[0]
-                if has(exe):
-                    def make_tool_cb(c):
-                        return lambda: run(c)
-                    self.draw_button(bx, by, 350, 28, label, make_tool_cb(cmd), f"tool_{title}_{idx}")
+                tool_available = has(cmd.split()[0])
+                callback = lambda command=cmd: run(command)
+                self.draw_button(
+                    bx, by, 350, 28, label, callback, f"tool_{title}_{idx}",
+                    enabled=tool_available
+                )
 
-            num_rows = math.ceil(len(tools) / 2)
+            num_rows = max(idx for idx, _, _ in visible_tools) // 2 + 1
             y += num_rows * 36 + 18
 
         return y - start_y
@@ -1537,8 +1289,8 @@ class MdeonSettingsCairo:
         self.ctx.line_to(self.width, footer_y)
         self.ctx.stroke()
 
-        autostart_tab_x = 20 + self.TABS.index("Autostart") * (tab_w + tab_gap)
-        save_button_x = autostart_tab_x + (tab_w - 116) / 2
+        tools_tab_x = 20 + self.TABS.index("Tools") * (tab_w + tab_gap)
+        save_button_x = tools_tab_x + (tab_w - 116) / 2
 
         # Status text
         self.ctx.set_source_rgb(0.75, 0.75, 0.78)
@@ -1550,7 +1302,7 @@ class MdeonSettingsCairo:
             status_text = status_text[:-4] + "..."
         self.ctx.show_text(status_text)
 
-        # Align the fixed action button with the Autostart tab above.
+        # Align the fixed action button with the Tools tab above.
         self.draw_button(save_button_x, footer_y + 11, 116, 30, "Save & Apply", lambda: self.save_settings(), "btn_save", primary=True)
 
         # Content Area (with Clipping)
@@ -1575,14 +1327,12 @@ class MdeonSettingsCairo:
         elif self.active_tab == 2:
             total_content_height = self.draw_wayland_tab(content_y)
         elif self.active_tab == 3:
-            total_content_height = self.draw_autostart_tab(content_y)
-        elif self.active_tab == 4:
             total_content_height = self.draw_tools_tab(content_y)
         self.ctx.restore()
         self.ctx.restore()
 
         self.max_scroll_y = max(0, total_content_height - content_view_height)
-        content_widths = [700, 760, 760, self.width - 30, 750]
+        content_widths = [700, 760, 760, 750]
         content_width = content_widths[self.active_tab]
         self.max_scroll_x = max(0, content_width - content_view_width)
         clamped_scroll_y = min(self.scroll_y, self.max_scroll_y)
@@ -1794,6 +1544,11 @@ class MdeonSettingsCairo:
             self.redraw()
         else:
             if string_val and string_val.isprintable():
+                if (
+                    self.focused_entry == "DEBUG_LOG_MAX_FILES"
+                    and not all(char in "0123456789" for char in string_val)
+                ):
+                    return
                 self.form_values[self.focused_entry] = curr + string_val
                 self.redraw()
 
@@ -1923,6 +1678,7 @@ if __name__ == "__main__":
     try:
         if SESSION_TYPE == "wayland" and os.environ.get("WAYLAND_DISPLAY"):
             logger.info("Starting MDEON Settings in Wayland Mode...")
+            detach_from_terminal()
             try:
                 run_cairo_gtk(MdeonSettingsCairo, "MDEON Settings", 780, 600, 520, 300)
             except Exception as e:
@@ -1931,6 +1687,7 @@ if __name__ == "__main__":
                 logger.warning("Wayland window startup failed (%s); falling back to X11.", e)
                 run_x11()
         elif os.environ.get("DISPLAY"):
+            detach_from_terminal()
             run_x11()
         else:
             raise RuntimeError("No graphical display available (Wayland or X11).")

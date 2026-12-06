@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 MDEON Ultra-Lightweight Desktop Shell (Zero-Toolkit Edition)
-- Rendering: Pure PyCairo + Native librsvg / GdkPixbuf (Zero GTK/Qt GUI widgets)
+- Rendering: Pure PyCairo + Native librsvg (Zero GTK/Qt GUI widgets)
 - Freedesktop (XDG) Icon Theme Specification matching GTK4/Xfce (Resolves Chrome PWAs via hicolor)
 - Hierarchical "Open With" submenu based on Gio.AppInfo (matching mdeon-desktop.py)
 - Modular: Works across any WM, compositor, file manager, and terminal
@@ -26,6 +26,8 @@ import shlex
 import tempfile
 import warnings
 import json
+import gc
+from collections import OrderedDict
 from pathlib import Path
 
 import cairo
@@ -814,34 +816,8 @@ def safe_popen(cmd_args, cwd=None):
         return False
 
 
-# ----------------------------------------------------------------------
-# XDG Standard Icon Theme Specification Engine
-# ----------------------------------------------------------------------
-try:
-    gdk_pixbuf = ctypes.cdll.LoadLibrary("libgdk-pixbuf-2.0.so.0")
-    gdk_pixbuf.gdk_pixbuf_new_from_file_at_scale.restype = ctypes.c_void_p
-    gdk_pixbuf.gdk_pixbuf_new_from_file_at_scale.argtypes = [
-        ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p
-    ]
-    gdk_pixbuf.gdk_pixbuf_get_pixels.restype = ctypes.c_void_p
-    gdk_pixbuf.gdk_pixbuf_get_pixels.argtypes = [ctypes.c_void_p]
-    gdk_pixbuf.gdk_pixbuf_get_rowstride.restype = ctypes.c_int
-    gdk_pixbuf.gdk_pixbuf_get_rowstride.argtypes = [ctypes.c_void_p]
-    gdk_pixbuf.gdk_pixbuf_get_n_channels.restype = ctypes.c_int
-    gdk_pixbuf.gdk_pixbuf_get_n_channels.argtypes = [ctypes.c_void_p]
-    gdk_pixbuf.gdk_pixbuf_get_width.restype = ctypes.c_int
-    gdk_pixbuf.gdk_pixbuf_get_width.argtypes = [ctypes.c_void_p]
-    gdk_pixbuf.gdk_pixbuf_get_height.restype = ctypes.c_int
-    gdk_pixbuf.gdk_pixbuf_get_height.argtypes = [ctypes.c_void_p]
-
-    gobject = ctypes.cdll.LoadLibrary("libgobject-2.0.so.0")
-    gobject.g_object_unref.argtypes = [ctypes.c_void_p]
-    HAVE_GDK_PIXBUF = True
-except Exception:
-    HAVE_GDK_PIXBUF = False
-
-
 class XdgIconTheme:
+    CACHE_LIMIT = 128
     BASE_DIRS = [
         Path.home() / ".local/share/icons",
         Path.home() / ".icons",
@@ -849,14 +825,19 @@ class XdgIconTheme:
         Path("/usr/share/icons"),
         Path("/usr/share/pixmaps")
     ]
-    EXTENSIONS = [".png", ".svg", ".xpm", ".svgz"]
+    EXTENSIONS = [".png", ".svg", ".svgz"]
 
     def __init__(self, target_size=48):
         self.target_size = target_size
-        self.cache = {}
-        self.path_cache = {}
-        self.surface_buffers = {}
+        self.cache = OrderedDict()
+        self.path_cache = OrderedDict()
         self.theme_chain = self._detect_theme_chain()
+
+    def _remember_path(self, icon_name, icon_path):
+        self.path_cache[icon_name] = icon_path
+        self.path_cache.move_to_end(icon_name)
+        while len(self.path_cache) > self.CACHE_LIMIT:
+            self.path_cache.popitem(last=False)
 
     def _detect_theme_chain(self):
         primary = None
@@ -992,20 +973,21 @@ class XdgIconTheme:
 
             icon_clean = re.sub(r"\.(png|svg|xpm|svgz|ico)$", "", str(raw_name).strip(), flags=re.I)
             if icon_clean in self.path_cache:
+                self.path_cache.move_to_end(icon_clean)
                 return self.path_cache[icon_clean]
 
             # Targeted PWA resolution
             if icon_clean.startswith("chrome-") or "crx_" in icon_clean:
                 pwa = self._find_pwa_icon(icon_clean)
                 if pwa:
-                    self.path_cache[icon_clean] = pwa
+                    self._remember_path(icon_clean, pwa)
                     return pwa
 
             # Standard theme search
             for theme in self.theme_chain:
                 found = self._find_icon_in_theme(theme, icon_clean)
                 if found:
-                    self.path_cache[icon_clean] = found
+                    self._remember_path(icon_clean, found)
                     return found
 
             # Pixmaps
@@ -1014,7 +996,7 @@ class XdgIconTheme:
                 cand = pix / f"{icon_clean}{ext}"
                 if cand.is_file():
                     res = str(cand)
-                    self.path_cache[icon_clean] = res
+                    self._remember_path(icon_clean, res)
                     return res
 
             # Fallback
@@ -1023,7 +1005,7 @@ class XdgIconTheme:
                 for match in user_icons.rglob(f"{icon_clean}.*"):
                     if match.suffix.lower() in self.EXTENSIONS:
                         res = str(match)
-                        self.path_cache[icon_clean] = res
+                        self._remember_path(icon_clean, res)
                         return res
 
         return None
@@ -1032,8 +1014,9 @@ class XdgIconTheme:
         if not icon_path or not os.path.exists(icon_path):
             return None
 
+        extension = Path(icon_path).suffix.lower()
         # 1. Native librsvg vector rendering
-        if icon_path.endswith((".svg", ".svgz")) and HAVE_RSVG:
+        if extension in (".svg", ".svgz") and HAVE_RSVG:
             try:
                 handle = Rsvg.Handle.new_from_file(icon_path)
                 surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, self.target_size, self.target_size)
@@ -1052,7 +1035,7 @@ class XdgIconTheme:
                 logger.debug(f"RSVG render error: {e}")
 
         # 2. Native Cairo PNG loader (Cleanest, eliminates halo and buffer corruption)
-        if icon_path.endswith(".png"):
+        if extension == ".png":
             try:
                 orig = cairo.ImageSurface.create_from_png(icon_path)
                 w, h = orig.get_width(), orig.get_height()
@@ -1068,77 +1051,21 @@ class XdgIconTheme:
             except Exception as e:
                 logger.debug(f"Cairo PNG load error: {e}")
 
-        # 3. GdkPixbuf loader
-        if HAVE_GDK_PIXBUF:
-            try:
-                pb = gdk_pixbuf.gdk_pixbuf_new_from_file_at_scale(
-                    icon_path.encode("utf-8"), self.target_size, self.target_size, 1, None
-                )
-                if pb:
-                    w = gdk_pixbuf.gdk_pixbuf_get_width(pb)
-                    h = gdk_pixbuf.gdk_pixbuf_get_height(pb)
-                    stride = gdk_pixbuf.gdk_pixbuf_get_rowstride(pb)
-                    n_ch = gdk_pixbuf.gdk_pixbuf_get_n_channels(pb)
-                    pixels_ptr = gdk_pixbuf.gdk_pixbuf_get_pixels(pb)
-                    raw_bytes = ctypes.string_at(pixels_ptr, stride * h)
-
-                    cairo_raw = bytearray(w * h * 4)
-                    for row in range(h):
-                        srow = row * stride
-                        trow = row * w * 4
-                        for col in range(w):
-                            sp = srow + col * n_ch
-                            tp = trow + col * 4
-                            r = raw_bytes[sp]
-                            g = raw_bytes[sp + 1]
-                            b = raw_bytes[sp + 2]
-                            a = raw_bytes[sp + 3] if n_ch == 4 else 255
-                            cairo_raw[tp] = (b * a + 127) // 255
-                            cairo_raw[tp + 1] = (g * a + 127) // 255
-                            cairo_raw[tp + 2] = (r * a + 127) // 255
-                            cairo_raw[tp + 3] = a
-
-                    surf = cairo.ImageSurface.create_for_data(
-                        cairo_raw, cairo.FORMAT_ARGB32, w, h, w * 4
-                    )
-                    self.surface_buffers[icon_path] = cairo_raw
-                    gobject.g_object_unref(pb)
-                    return surf
-            except Exception as e:
-                logger.debug(f"GdkPixbuf load error: {e}")
-
-        # 4. Pillow Fallback
-        if HAVE_PIL:
-            try:
-                im = Image.open(icon_path).convert("RGBA")
-                buf = io.BytesIO()
-                im.save(buf, format="PNG")
-                buf.seek(0)
-                orig = cairo.ImageSurface.create_from_png(buf)
-                w, h = orig.get_width(), orig.get_height()
-                if w == self.target_size and h == self.target_size:
-                    return orig
-                elif w > 0 and h > 0:
-                    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, self.target_size, self.target_size)
-                    cr = cairo.Context(surf)
-                    cr.scale(self.target_size / w, self.target_size / h)
-                    cr.set_source_surface(orig, 0, 0)
-                    cr.paint()
-                    return surf
-            except Exception as e:
-                logger.debug(f"Pillow load error: {e}")
-
         return None
 
     def get_cairo_surface(self, icon_names, is_dir=False):
         cache_key = tuple(icon_names) if isinstance(icon_names, list) else (icon_names,)
         if cache_key in self.cache:
+            self.cache.move_to_end(cache_key)
             return self.cache[cache_key]
 
         icon_path = self.find_icon_path(icon_names)
         surf = self.load_surface_from_file(icon_path) if icon_path else None
 
         self.cache[cache_key] = surf
+        self.cache.move_to_end(cache_key)
+        while len(self.cache) > self.CACHE_LIMIT:
+            self.cache.popitem(last=False)
         return surf
 
 
@@ -1159,6 +1086,7 @@ class MdeonCoreDesktop:
         self.layout_config = load_desktop_layout()
         self.monitors = []
         self.monitor_wallpapers = {}
+        self.wallpaper_surfaces = {}
         self.active_default_monitor = None
         self.default_monitor_missing = False
         self.last_topology_check = 0
@@ -1234,26 +1162,9 @@ class MdeonCoreDesktop:
         self.data_buffer = self.surface.get_data()
 
     def reload_wallpaper(self):
+        self.wallpaper_surfaces = {}
+        self.monitor_wallpapers = {}
         self.wallpaper_surface = None
-        if HAVE_PIL and self.wallpaper_path and os.path.exists(self.wallpaper_path):
-            try:
-                im = Image.open(self.wallpaper_path).convert("RGBA")
-                im = im.resize((self.width, self.height), Image.Resampling.BILINEAR)
-                w, h = im.size
-                rgba = im.tobytes()
-                raw = bytearray(w * h * 4)
-                for idx in range(w * h):
-                    sp = idx * 4
-                    r, g, b, a = rgba[sp], rgba[sp+1], rgba[sp+2], rgba[sp+3]
-                    raw[sp] = (b * a + 127) // 255
-                    raw[sp+1] = (g * a + 127) // 255
-                    raw[sp+2] = (r * a + 127) // 255
-                    raw[sp+3] = a
-                self.wallpaper_surface = cairo.ImageSurface.create_for_data(
-                    raw, cairo.FORMAT_ARGB32, w, h, w * 4
-                )
-            except Exception as e:
-                logger.error(f"Wallpaper load error: {e}")
 
     def update_monitor_topology(self, monitors=None):
         monitors = get_active_monitors() if monitors is None else monitors
@@ -1304,17 +1215,14 @@ class MdeonCoreDesktop:
             self.modal_buttons = []
 
         self.monitor_wallpapers = {}
+        self.wallpaper_surfaces = {}
         wallpaper_overrides = self.layout_config.get("wallpapers", {})
         for monitor in monitors:
             if len(monitors) == 1:
                 wallpaper_path = self.wallpaper_path
             else:
                 wallpaper_path = wallpaper_overrides.get(monitor["name"], self.wallpaper_path)
-            self.monitor_wallpapers[monitor["name"]] = self._load_wallpaper_surface(
-                wallpaper_path,
-                monitor["width"],
-                monitor["height"],
-            )
+            self.monitor_wallpapers[monitor["name"]] = self._load_wallpaper_surface(wallpaper_path)
         self.layout_icons()
         if self.default_monitor_missing:
             self.show_default_monitor_recovery()
@@ -1456,31 +1364,49 @@ class MdeonCoreDesktop:
         except OSError as exc:
             logger.warning("Could not save default wallpaper: %s", exc)
 
-    def _load_wallpaper_surface(self, wallpaper_path, width, height):
-        if not HAVE_PIL or not wallpaper_path or not os.path.isfile(wallpaper_path):
+    def _load_wallpaper_surface(self, wallpaper_path, width=None, height=None):
+        if not wallpaper_path or not os.path.isfile(wallpaper_path):
             return None
+        wallpaper_path = os.path.abspath(os.path.expanduser(wallpaper_path))
+        if wallpaper_path in self.wallpaper_surfaces:
+            return self.wallpaper_surfaces[wallpaper_path]
+
         try:
-            image = Image.open(wallpaper_path).convert("RGBA")
-            scale = max(width / image.width, height / image.height)
-            scaled_size = (max(width, round(image.width * scale)), max(height, round(image.height * scale)))
-            image = image.resize(scaled_size, Image.Resampling.BILINEAR)
-            left = (image.width - width) // 2
-            top = (image.height - height) // 2
-            image = image.crop((left, top, left + width, top + height))
-            rgba = image.tobytes()
-            raw = bytearray(width * height * 4)
-            for idx in range(width * height):
-                source = idx * 4
-                raw[source] = (rgba[source + 2] * rgba[source + 3] + 127) // 255
-                raw[source + 1] = (rgba[source + 1] * rgba[source + 3] + 127) // 255
-                raw[source + 2] = (rgba[source] * rgba[source + 3] + 127) // 255
-                raw[source + 3] = rgba[source + 3]
-            return cairo.ImageSurface.create_for_data(
-                raw, cairo.FORMAT_ARGB32, width, height, width * 4
-            )
+            if Path(wallpaper_path).suffix.lower() == ".png":
+                surface = cairo.ImageSurface.create_from_png(wallpaper_path)
+            elif HAVE_PIL:
+                with Image.open(wallpaper_path) as image:
+                    encoded = io.BytesIO()
+                    image.convert("RGBA").save(encoded, format="PNG")
+                    encoded.seek(0)
+                    surface = cairo.ImageSurface.create_from_png(encoded)
+            else:
+                return None
+            self.wallpaper_surfaces[wallpaper_path] = surface
+            return surface
         except Exception as exc:
             logger.warning("Could not load monitor wallpaper %s: %s", wallpaper_path, exc)
             return None
+
+    def _paint_monitor_wallpaper(self, monitor, wallpaper):
+        monitor_x = monitor["x"]
+        monitor_y = monitor["y"]
+        width = monitor["width"]
+        height = monitor["height"]
+        source_width = wallpaper.get_width()
+        source_height = wallpaper.get_height()
+        scale = max(width / source_width, height / source_height)
+        offset_x = (width / scale - source_width) / 2
+        offset_y = (height / scale - source_height) / 2
+
+        self.ctx.save()
+        self.ctx.rectangle(monitor_x, monitor_y, width, height)
+        self.ctx.clip()
+        self.ctx.translate(monitor_x, monitor_y)
+        self.ctx.scale(scale, scale)
+        self.ctx.set_source_surface(wallpaper, offset_x, offset_y)
+        self.ctx.paint()
+        self.ctx.restore()
 
     def layout_icons(self):
         if not self.monitors:
@@ -1645,6 +1571,7 @@ class MdeonCoreDesktop:
             pass
 
     def refresh_items(self):
+        previous_item_count = len(self.items)
         self.items = []
         has_trash = TRASH_FILES_DIR.exists() and any(TRASH_FILES_DIR.iterdir())
         v_map = {
@@ -1690,6 +1617,8 @@ class MdeonCoreDesktop:
         self.selected_idx = -1
         self.selected_indices.clear()
         self.layout_icons()
+        if max(previous_item_count, len(self.items)) >= 64:
+            gc.collect()
 
     # ------------------------------------------------------------------
     # Modular Launchers & System Fallbacks
@@ -2194,8 +2123,7 @@ class MdeonCoreDesktop:
                 self.ctx.clip()
                 wallpaper = self.monitor_wallpapers.get(monitor["name"])
                 if wallpaper:
-                    self.ctx.set_source_surface(wallpaper, monitor["x"], monitor["y"])
-                    self.ctx.paint()
+                    self._paint_monitor_wallpaper(monitor, wallpaper)
                 else:
                     self.ctx.set_source_rgb_raw(*self.bg_color)
                     self.ctx.paint()

@@ -32,6 +32,7 @@ import time
 import warnings
 
 import cairo
+from mdeon_detach import detach_from_terminal
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -2380,6 +2381,8 @@ def main():
 
     if not acquire_instance_lock():
         return
+
+    detach_from_terminal()
 
     if args.backend == "wayland" or (args.backend == "auto" and is_wayland_session()):
         if args.backend == "auto" and os.environ.get("DISPLAY"):

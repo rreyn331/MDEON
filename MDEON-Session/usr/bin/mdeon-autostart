@@ -4,27 +4,44 @@ MDEON Autostart Manager (Zero-Toolkit Edition)
 - Rendering: Pure PyCairo + ctypes (Zero GTK/Qt widgets)
 - Dual backend: Direct X11 & native GTK4 Wayland window
 - Full UI Feature Parity with GTK version:
-    * Dashboard Menu (Buttons 1 - 8)
+    * Dashboard menu for entry management, diagnostics, and profiles
     * Manage Entries page with interactive scrollbar and inline toggles
+    * Named startup profiles with per-profile entry rules and keyword templates
     * Edit Entry Modal with text input fields and dropdown phase selector
     * Add Entry Modal, Delete Entry Picker, and Text Viewer
 """
 
+import configparser
+import datetime
+import ipaddress
+import json
 import os
+import platform
 import re
+import select
+import signal
 import sys
 import time
 import shlex
 import shutil
 import fcntl
+import stat
 import ctypes
 import logging
 import tempfile
 import subprocess
+import tarfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import deque
 from pathlib import Path
 
 import cairo
 from mdeon_cairo_gtk import run_cairo_gtk
+from mdeon_detach import detach_from_terminal
 from mdeon_theme import ThemedContext, prefers_light_scheme
 
 # ----------------------------------------------------------------------
@@ -59,11 +76,45 @@ logger = logging.getLogger("mdeon-autostart")
 SYSTEM_DIR = "/etc/xdg/autostart"
 USER_DIR = os.path.expanduser("~/.config/autostart")
 STATE_DIR = os.path.expanduser("~/.local/share/mdeon-autostart")
+CONFIG_DIR = os.path.expanduser("~/.config/mdeon-autostart")
+PROFILES_DIR = os.path.join(CONFIG_DIR, "profiles")
+ACTIVE_PROFILE_FILE = os.path.join(STATE_DIR, "active_profile")
+DEPENDENCIES_FILE = os.path.join(CONFIG_DIR, "dependencies.conf")
+NETWORK_ROUTE_FILE = "/proc/net/route"
+IPV6_NETWORK_ROUTE_FILE = "/proc/net/ipv6_route"
+SYS_CLASS_NET_DIR = "/sys/class/net"
 LOG_FILE = os.path.join(STATE_DIR, "session.log")
+EVENTS_FILE = os.path.join(STATE_DIR, "events.jsonl")
+APP_LOG_DIR = os.path.join(STATE_DIR, "logs")
 POLKIT_LOCK_FILE = os.path.join(STATE_DIR, "polkit-start.lock")
+MONITOR_LOCK_FILE = os.path.join(STATE_DIR, "process-monitor.lock")
+
+MONITOR_POLL_SECONDS = 3.0
+MONITOR_START_GRACE_SECONDS = 10.0
+MONITOR_RESTART_LIMIT = 5
+MONITOR_RESTART_BASE_SECONDS = 10.0
+MONITOR_RESTART_MAX_SECONDS = 60.0
+MONITOR_STABLE_SECONDS = 60.0
 
 USE_PARALLEL = False
 DRY_RUN = False
+CHECK_PROCESS_STATUS = True
+DEPENDENCY_DEFAULT_TIMEOUT = 15.0
+DEPENDENCY_MAX_TIMEOUT = 3600.0
+DEPENDENCY_POLL_SECONDS = 0.25
+UI_STATUS_REFRESH_SECONDS = 10.0
+PROFILE_TEMPLATES = {
+    "gaming": (
+        "backup", "code", "discord", "dropbox", "intellij", "kdeconnect",
+        "nextcloud", "onedrive", "slack", "syncthing", "update",
+    ),
+    "coding": ("game", "heroic", "lutris", "spotify", "steam", "torrent"),
+    "minimal": (
+        "backup", "baloo", "code", "compositor", "conky", "discord", "dropbox",
+        "intellij", "kdeconnect", "nextcloud", "onedrive", "slack", "steam",
+        "syncthing", "tracker", "update", "wallpaper",
+    ),
+}
 
 DESKTOP = os.environ.get(
     "XDG_CURRENT_DESKTOP",
@@ -74,6 +125,8 @@ SESSION_TYPE = os.environ.get(
     "XDG_SESSION_TYPE", "wayland" if os.environ.get("WAYLAND_DISPLAY") else "x11"
 ).lower()
 ENTRY_FILE = {}
+SESSION_ID = ""
+EXIT_WATCHER_PIDS = []
 
 # ----------------------------------------------------------------------
 # Security & Sanitization Helpers
@@ -97,6 +150,187 @@ def ensure_directory_secure(path, private=False):
         except OSError:
             pass
 
+def validate_profile_name(name):
+    name = sanitize_desktop_value(name)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}", name):
+        raise ValueError(
+            "Profile names must start with a letter or number and contain only "
+            "letters, numbers, spaces, dots, underscores, or hyphens."
+        )
+    return name
+
+def profile_config_path(name, profiles_dir=None):
+    name = validate_profile_name(name)
+    return os.path.join(profiles_dir or PROFILES_DIR, f"{name}.conf")
+
+def write_profile_config(parser, path):
+    validate_regular_or_missing(path)
+    directory = os.path.dirname(os.path.abspath(path))
+    ensure_directory_secure(directory, private=True)
+    fd, temp_path = tempfile.mkstemp(
+        prefix=".mdeon-profile-", suffix=".tmp", dir=directory, text=True
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as profile_file:
+            parser.write(profile_file)
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+def load_profile_config(name, profiles_dir=None):
+    path = profile_config_path(name, profiles_dir)
+    validate_regular_or_missing(path)
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        with open(path, "r", encoding="utf-8") as profile_file:
+            parser.read_file(profile_file)
+    except FileNotFoundError:
+        return parser
+    return parser
+
+def list_profiles(profiles_dir=None):
+    directory = profiles_dir or PROFILES_DIR
+    names = {"default"}
+    try:
+        with os.scandir(directory) as profile_files:
+            for profile_file in profile_files:
+                if (
+                    profile_file.name.endswith(".conf")
+                    and profile_file.is_file(follow_symlinks=False)
+                ):
+                    try:
+                        names.add(validate_profile_name(profile_file.name[:-5]))
+                    except ValueError:
+                        continue
+    except FileNotFoundError:
+        pass
+    return sorted(names, key=str.casefold)
+
+def get_active_profile():
+    validate_regular_or_missing(ACTIVE_PROFILE_FILE)
+    try:
+        with open(ACTIVE_PROFILE_FILE, "r", encoding="utf-8") as profile_file:
+            name = validate_profile_name(profile_file.read().strip())
+    except FileNotFoundError:
+        return "default"
+    if name not in list_profiles():
+        raise ValueError(f"Active profile does not exist: {name}")
+    return name
+
+def save_active_profile(name):
+    name = validate_profile_name(name)
+    if name not in list_profiles():
+        raise ValueError(f"Profile does not exist: {name}")
+    validate_regular_or_missing(ACTIVE_PROFILE_FILE)
+    directory = os.path.dirname(ACTIVE_PROFILE_FILE)
+    ensure_directory_secure(directory, private=True)
+    fd, temp_path = tempfile.mkstemp(
+        prefix=".mdeon-active-profile-", suffix=".tmp", dir=directory, text=True
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as pointer_file:
+            pointer_file.write(name + "\n")
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, ACTIVE_PROFILE_FILE)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+def create_profile(name):
+    name = validate_profile_name(name)
+    if name.casefold() == "default":
+        raise ValueError("The default profile is built in and cannot be created.")
+    if name in list_profiles():
+        raise FileExistsError(f"Profile already exists: {name}")
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    write_profile_config(parser, profile_config_path(name))
+    return name
+
+def delete_profile(name):
+    name = validate_profile_name(name)
+    if name.casefold() == "default":
+        raise ValueError("The default profile cannot be deleted.")
+    path = profile_config_path(name)
+    validate_regular_or_missing(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Profile does not exist: {name}")
+    if get_active_profile() == name:
+        save_active_profile("default")
+    os.unlink(path)
+
+def load_profile_disabled_entries(name):
+    name = validate_profile_name(name)
+    parser = load_profile_config(name)
+    disabled = set()
+    if parser.has_section("disabled_entries"):
+        for base, value in parser.items("disabled_entries"):
+            if not base.endswith(".desktop") or os.path.basename(base) != base:
+                raise ValueError(f"Invalid autostart entry name in profile {name}: {base}")
+            try:
+                if parser.getboolean("disabled_entries", base):
+                    disabled.add(base)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid disabled_entries value for {base} in profile {name}"
+                ) from exc
+    return disabled
+
+def set_profile_entry_allowed(name, base, allowed):
+    name = validate_profile_name(name)
+    if not base.endswith(".desktop") or os.path.basename(base) != base:
+        raise ValueError(f"Invalid autostart entry name: {base}")
+    if name not in list_profiles():
+        raise FileNotFoundError(f"Profile does not exist: {name}")
+    parser = load_profile_config(name)
+    if not parser.has_section("disabled_entries"):
+        parser.add_section("disabled_entries")
+    if allowed:
+        parser.remove_option("disabled_entries", base)
+    else:
+        parser.set("disabled_entries", base, "true")
+    write_profile_config(parser, profile_config_path(name))
+
+def generate_smart_profile(name, template, entries=None):
+    name = validate_profile_name(name)
+    template = str(template).strip().lower()
+    if template not in PROFILE_TEMPLATES:
+        raise ValueError(f"Unknown profile template: {template}")
+    if name.casefold() == "default" or name in list_profiles():
+        raise FileExistsError(f"Profile already exists: {name}")
+    if entries is None:
+        entries = collect_entries()
+
+    keywords = PROFILE_TEMPLATES[template]
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.add_section("disabled_entries")
+    disabled = set()
+    for base, filename in entries.items():
+        desktop_file = DesktopFile(filename)
+        searchable = " ".join(
+            (
+                base,
+                desktop_file.get("Name", ""),
+                desktop_file.get("Exec", ""),
+                desktop_file.get("Categories", ""),
+            )
+        ).lower()
+        if any(keyword in searchable for keyword in keywords):
+            parser.set("disabled_entries", base, "true")
+            disabled.add(base)
+    write_profile_config(parser, profile_config_path(name))
+    return disabled
+
 def sanitize_desktop_value(value):
     if value is None:
         return ""
@@ -111,6 +345,351 @@ def validate_regular_or_missing(path):
     validate_no_symlink(path)
     if os.path.exists(path) and not os.path.isfile(path):
         raise RuntimeError(f"Refusing to write non-regular file: {path}")
+
+def safe_session_environment():
+    keys = (
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "XDG_SESSION_DESKTOP",
+        "XDG_SESSION_CLASS",
+    )
+    return {key: os.environ[key] for key in keys if os.environ.get(key)}
+
+def append_structured_event(event, **fields):
+    ensure_directory_secure(STATE_DIR, private=True)
+    record = {
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(
+            timespec="milliseconds"
+        ),
+        "session_id": SESSION_ID or None,
+        "event": event,
+        "pid": os.getpid(),
+    }
+    record.update(fields)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(EVENTS_FILE, flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as event_file:
+        os.fchmod(event_file.fileno(), 0o600)
+        event_file.write(json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n")
+
+def event_from_message(message):
+    match = re.match(r"\[EXEC\]\[([^\]]+)\] Starting (.+)", message)
+    if match:
+        return "launch_requested", {"phase": match.group(1), "entry": match.group(2)}
+    match = re.match(r"\[EXEC\]\[([^\]]+)\] ERROR ([^:]+): (.*)", message)
+    if match:
+        return "launch_error", {
+            "phase": match.group(1),
+            "entry": match.group(2),
+            "error": match.group(3),
+        }
+    match = re.match(r"\[SKIP\]\[([^\]]+)\] ([^:]+): (.*)", message)
+    if match:
+        return "entry_skipped", {
+            "phase": match.group(1),
+            "entry": match.group(2),
+            "reason": match.group(3),
+        }
+    if message.startswith("[CRASH]"):
+        return "app_crash", {}
+    if message.startswith("[POLKIT]"):
+        return "polkit", {}
+    if message.startswith("[WAIT]"):
+        return "dependency_wait", {}
+    if message.startswith("[CONFIG] ERROR"):
+        return "configuration_error", {}
+    return "log", {}
+
+def append_session_message(message, event=None, **fields):
+    message = str(message).replace("\r", " ").replace("\n", " | ")
+    message = "".join(
+        character if character == "\t" or ord(character) >= 32 and ord(character) != 127 else " "
+        for character in message
+    )
+    ensure_directory_secure(STATE_DIR, private=True)
+    stamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    validate_regular_or_missing(LOG_FILE)
+    with open(LOG_FILE, "a", encoding="utf-8") as log_file:
+        log_file.write(f"[{stamp}] {message}\n")
+    classified_event, classified_fields = event_from_message(message)
+    classified_fields.update(fields)
+    append_structured_event(
+        event or classified_event,
+        message=message,
+        **classified_fields,
+    )
+
+def reset_structured_events():
+    ensure_directory_secure(STATE_DIR, private=True)
+    validate_regular_or_missing(EVENTS_FILE)
+    with open(EVENTS_FILE, "w", encoding="utf-8") as event_file:
+        os.chmod(EVENTS_FILE, 0o600)
+
+def app_stderr_path(base):
+    safe_base = re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(base))
+    return os.path.join(APP_LOG_DIR, f"{safe_base}.err")
+
+def open_app_stderr(base):
+    ensure_directory_secure(APP_LOG_DIR, private=True)
+    path = app_stderr_path(base)
+    validate_regular_or_missing(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(path, flags, 0o600)
+    if os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)
+        raise RuntimeError(f"Application log is not owned by current user: {path}")
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "ab"), path
+
+def tail_app_stderr(base, limit=5):
+    path = app_stderr_path(base)
+    validate_regular_or_missing(path)
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", encoding="utf-8", errors="replace") as error_file:
+        return [
+            line.rstrip("\r\n")
+            for line in deque(error_file, maxlen=limit)
+            if line.strip()
+        ]
+
+def reap_exit_watchers():
+    remaining = []
+    for pid in EXIT_WATCHER_PIDS:
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            continue
+        if waited_pid == 0:
+            remaining.append(pid)
+    EXIT_WATCHER_PIDS[:] = remaining
+
+def read_structured_events(path=None):
+    events_path = path or EVENTS_FILE
+    validate_regular_or_missing(events_path)
+    try:
+        event_file = open(events_path, "r", encoding="utf-8")
+    except FileNotFoundError:
+        return []
+
+    events = []
+    with event_file:
+        for line_number, line in enumerate(event_file, start=1):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                logger.warning(
+                    "Ignoring malformed structured event at %s:%d: %s",
+                    events_path,
+                    line_number,
+                    exc,
+                )
+                continue
+            if isinstance(record, dict):
+                events.append(record)
+    return events
+
+def current_session_events(events=None):
+    records = read_structured_events() if events is None else events
+    starts = [record for record in records if record.get("event") == "session_start"]
+    if not starts:
+        return []
+    session_id = starts[-1].get("session_id")
+    return [
+        record for record in records
+        if record.get("session_id") == session_id
+    ]
+
+def diagnose_session():
+    events = current_session_events()
+    session_start = next(
+        (record for record in events if record.get("event") == "session_start"),
+        {},
+    )
+    launched = [record for record in events if record.get("event") == "app_started"]
+    successful = [record for record in events if record.get("event") == "app_exit"]
+    crashed = [record for record in events if record.get("event") == "app_crash"]
+    launch_errors = [record for record in events if record.get("event") == "launch_error"]
+    ended = successful + crashed
+    running_count = max(0, len(launched) - len(ended))
+
+    lines = [
+        "MDEON Autostart Diagnostics",
+        f"Session log: {LOG_FILE}",
+        f"Structured events: {EVENTS_FILE}",
+    ]
+    if not session_start:
+        lines.append("No structured session data found.")
+        return "\n".join(lines)
+
+    lines.extend([
+        f"Session ID: {session_start.get('session_id', 'unknown')}",
+        f"Mode: {session_start.get('mode', 'unknown')}",
+        f"Total entries launched: {len(launched)}",
+        f"Successful exits: {len(successful)}",
+        f"Crashed: {len(crashed)}",
+        f"Launch errors: {len(launch_errors)}",
+        f"Still running or exit not yet observed: {running_count}",
+    ])
+    for event in crashed:
+        lines.extend([
+            "",
+            f"-> [{event.get('phase', 'Unknown')}] {event.get('entry', 'unknown')}",
+            f"   Executable: {event.get('executable', 'unknown')}",
+            f"   Status: exited with code {event.get('exit_code', 'unknown')}",
+        ])
+        for error_line in event.get("stderr_tail", []):
+            lines.append(f"   stderr: {error_line}")
+    for event in launch_errors:
+        lines.extend([
+            "",
+            f"-> [{event.get('phase', 'Unknown')}] {event.get('entry', 'unknown')}",
+            f"   Status: launch failed ({event.get('error', 'unknown error')})",
+        ])
+    return "\n".join(lines)
+
+def read_session_log_tail(limit=500):
+    validate_regular_or_missing(LOG_FILE)
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as log_file:
+            lines = deque(log_file, maxlen=limit)
+    except FileNotFoundError:
+        return f"No session log found at {LOG_FILE}"
+    return "".join(lines).rstrip() or f"Session log is empty: {LOG_FILE}"
+
+def copy_text_to_clipboard(text):
+    if os.environ.get("WAYLAND_DISPLAY"):
+        command = shutil.which("wl-copy")
+        if command:
+            argv = [command]
+        else:
+            raise RuntimeError("Copying on Wayland requires wl-copy.")
+    else:
+        command = shutil.which("xclip")
+        if command:
+            argv = [command, "-selection", "clipboard"]
+        else:
+            command = shutil.which("xsel")
+            if not command:
+                raise RuntimeError("Copying on X11 requires xclip or xsel.")
+            argv = [command, "--clipboard", "--input"]
+
+    process = None
+    try:
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        process.communicate(text, timeout=5.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if process and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        raise RuntimeError(f"Could not copy diagnostics: {exc}") from exc
+    if process.returncode:
+        raise RuntimeError(f"Clipboard command failed with status {process.returncode}.")
+
+def build_postmortem_report():
+    try:
+        process_result = subprocess.run(
+            ["ps", "-u", str(os.getuid()), "-o", "pid=,comm="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5.0,
+            check=False,
+        )
+        process_state = (
+            process_result.stdout.strip()
+            if process_result.returncode == 0
+            else f"Unable to read process state: {process_result.stderr.strip()}"
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        process_state = f"Unable to read process state: {exc}"
+
+    lines = [
+        "MDEON Autostart Post-Mortem Report",
+        f"Generated: {datetime.datetime.now().astimezone().isoformat(timespec='seconds')}",
+        f"Platform: {platform.platform()}",
+        f"Python: {sys.version.split()[0]}",
+        f"Session environment (allowlisted): {json.dumps(safe_session_environment(), sort_keys=True)}",
+        "",
+        diagnose_session(),
+        "",
+        "Running process state (PID and command name only):",
+        process_state or "(empty)",
+    ]
+    return "\n".join(lines) + "\n"
+
+def export_diagnostics(destination=None):
+    ensure_directory_secure(STATE_DIR, private=True)
+    if destination:
+        archive_path = os.path.abspath(os.path.expanduser(destination))
+    else:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        archive_path = os.path.join(STATE_DIR, f"diagnostics-{stamp}.tar.gz")
+    parent = os.path.dirname(archive_path)
+    if not os.path.isdir(parent):
+        raise FileNotFoundError(f"Export directory does not exist: {parent}")
+    validate_regular_or_missing(archive_path)
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    archive_fd = os.open(archive_path, flags, 0o600)
+    try:
+        with os.fdopen(archive_fd, "wb") as archive_file:
+            with tempfile.TemporaryDirectory(
+                prefix="mdeon-diagnostics-",
+                dir=STATE_DIR,
+            ) as temp_dir:
+                report_path = os.path.join(temp_dir, "report.txt")
+                with open(report_path, "w", encoding="utf-8") as report_file:
+                    report_file.write(build_postmortem_report())
+                with tarfile.open(fileobj=archive_file, mode="w:gz") as archive:
+                    archive.add(report_path, arcname="report.txt")
+                    for filename, arcname in (
+                        (LOG_FILE, "session.log"),
+                        (EVENTS_FILE, "events.jsonl"),
+                    ):
+                        try:
+                            file_stat = os.lstat(filename)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISREG(file_stat.st_mode):
+                            archive.add(filename, arcname=arcname, recursive=False)
+                    try:
+                        app_logs = os.scandir(APP_LOG_DIR)
+                    except FileNotFoundError:
+                        app_logs = None
+                    if app_logs:
+                        with app_logs:
+                            for item in app_logs:
+                                if item.name.endswith(".err") and item.is_file(follow_symlinks=False):
+                                    archive.add(
+                                        item.path,
+                                        arcname=f"app-logs/{item.name}",
+                                        recursive=False,
+                                    )
+        os.chmod(archive_path, 0o600)
+    except (OSError, tarfile.TarError, RuntimeError):
+        try:
+            os.unlink(archive_path)
+        except FileNotFoundError:
+            pass
+        raise
+    return archive_path
 
 def parse_delay(value):
     try:
@@ -379,19 +958,224 @@ def detached_exec(exec_line, extra_env=None):
     except Exception as e:
         return str(e)
 
-def delayed_detached_exec(exec_line, delay, extra_env=None):
+def tracked_detached_exec(exec_line, base, phase, extra_env=None):
+    args, env_extra, err = split_exec_command(exec_line)
+    if err or not args:
+        return err or "missing executable"
+
+    env = os.environ.copy()
+    env.update(env_extra)
+    if extra_env:
+        env.update(extra_env)
+
+    pipe_fds = []
+    try:
+        read_fd, write_fd = os.pipe()
+        pipe_fds.extend((read_fd, write_fd))
+        ack_read_fd, ack_write_fd = os.pipe()
+        pipe_fds.extend((ack_read_fd, ack_write_fd))
+    except OSError as exc:
+        for fd in pipe_fds:
+            os.close(fd)
+        append_session_message(
+            f"[DIAGNOSTIC] Exit tracking unavailable for {base}: {exc}",
+            event="tracking_unavailable",
+            entry=base,
+            phase=phase,
+        )
+        return detached_exec(exec_line, extra_env)
+    try:
+        watcher_pid = os.fork()
+    except (AttributeError, OSError) as exc:
+        os.close(read_fd)
+        os.close(write_fd)
+        os.close(ack_read_fd)
+        os.close(ack_write_fd)
+        append_session_message(
+            f"[DIAGNOSTIC] Exit tracking unavailable for {base}: {exc}",
+            event="tracking_unavailable",
+            entry=base,
+            phase=phase,
+        )
+        return detached_exec(exec_line, extra_env)
+
+    if watcher_pid == 0:
+        os.close(read_fd)
+        os.close(ack_write_fd)
+        startup_reported = False
+        stderr_stream = None
+        try:
+            os.setsid()
+            if os.environ.get("MDEON_DEBUG") == "1":
+                stderr_stream, stderr_path = open_app_stderr(base)
+            else:
+                stderr_path = None
+                stderr_stream = open(os.devnull, "wb")
+
+            with open(os.devnull, "rb") as devnull_in, open(os.devnull, "wb") as devnull_out:
+                process = subprocess.Popen(
+                    args,
+                    stdin=devnull_in,
+                    stdout=devnull_out,
+                    stderr=stderr_stream,
+                    env=env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            stderr_stream.close()
+            stderr_stream = None
+            os.write(
+                write_fd,
+                json.dumps({"pid": process.pid, "stderr_log": stderr_path}).encode("utf-8")
+                + b"\n",
+            )
+            os.close(write_fd)
+            write_fd = -1
+            startup_reported = True
+            os.read(ack_read_fd, 1)
+            os.close(ack_read_fd)
+            return_code = process.wait()
+            stderr_tail = tail_app_stderr(base) if stderr_path else []
+            if return_code:
+                message = (
+                    f"[CRASH][{phase}] {base} exited with code {return_code}"
+                )
+                if stderr_tail:
+                    message += " | stderr: " + " / ".join(stderr_tail)
+                append_session_message(
+                    message,
+                    event="app_crash",
+                    entry=base,
+                    phase=phase,
+                    app_pid=process.pid,
+                    exit_code=return_code,
+                    stderr_tail=stderr_tail,
+                    stderr_log=stderr_path,
+                )
+            else:
+                append_session_message(
+                    f"[EXIT][{phase}] {base} exited successfully",
+                    event="app_exit",
+                    entry=base,
+                    phase=phase,
+                    app_pid=process.pid,
+                    exit_code=return_code,
+                    stderr_log=stderr_path,
+                )
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            if not startup_reported:
+                try:
+                    os.write(
+                        write_fd,
+                        json.dumps({"error": str(exc)}).encode("utf-8") + b"\n",
+                    )
+                except OSError:
+                    pass
+            else:
+                append_session_message(
+                    f"[DIAGNOSTIC][{phase}] Exit watcher failed for {base}: {exc}",
+                    event="watcher_error",
+                    entry=base,
+                    phase=phase,
+                )
+        finally:
+            if stderr_stream is not None:
+                stderr_stream.close()
+            if write_fd >= 0:
+                os.close(write_fd)
+            try:
+                os.close(ack_read_fd)
+            except OSError:
+                pass
+            os._exit(0)
+
+    os.close(write_fd)
+    os.close(ack_read_fd)
+    response = bytearray()
+    while b"\n" not in response:
+        chunk = os.read(read_fd, 4096)
+        if not chunk:
+            break
+        response.extend(chunk)
+    os.close(read_fd)
+    if not response:
+        os.close(ack_write_fd)
+        os.waitpid(watcher_pid, 0)
+        return "exit watcher failed before the application started"
+    try:
+        startup = json.loads(response.splitlines()[0])
+    except json.JSONDecodeError:
+        os.close(ack_write_fd)
+        os.waitpid(watcher_pid, 0)
+        return "exit watcher returned an invalid startup response"
+    if "error" in startup:
+        os.close(ack_write_fd)
+        os.waitpid(watcher_pid, 0)
+        return startup["error"]
+
+    EXIT_WATCHER_PIDS.append(watcher_pid)
+    try:
+        append_session_message(
+            f"[EXEC][{phase}] Started {base} (PID {startup['pid']})",
+            event="app_started",
+            entry=base,
+            phase=phase,
+            app_pid=startup["pid"],
+            watcher_pid=watcher_pid,
+            executable=os.path.basename(args[0]),
+            stderr_log=startup.get("stderr_log"),
+        )
+    finally:
+        os.write(ack_write_fd, b"1")
+        os.close(ack_write_fd)
+    return ""
+
+def delayed_detached_exec(
+    exec_line,
+    delay,
+    extra_env=None,
+    dependencies=None,
+    emit=None,
+    network_rules=None,
+    base="",
+    phase="",
+):
     delay = parse_delay(delay)
     try:
         pid = os.fork()
     except AttributeError:
         time.sleep(delay)
-        return detached_exec(exec_line, extra_env)
+        if network_rules and not network_conditions_met(network_rules):
+            message = (
+                f"[SKIP][{phase}] {base}: Network condition not met "
+                f"({network_rule_description(network_rules)})."
+            )
+            if emit:
+                emit(message)
+            else:
+                logger.info("%s", message)
+            return ""
+        if dependencies:
+            wait_for_dependencies(dependencies, emit)
+        return tracked_detached_exec(exec_line, base, phase, extra_env)
 
     if pid == 0:
         try:
             os.setsid()
             time.sleep(delay)
-            detached_exec(exec_line, extra_env)
+            if network_rules and not network_conditions_met(network_rules):
+                message = (
+                    f"[SKIP][{phase}] {base}: Network condition not met "
+                    f"({network_rule_description(network_rules)})."
+                )
+                if emit:
+                    emit(message)
+                else:
+                    logger.info("%s", message)
+                os._exit(0)
+            if dependencies:
+                wait_for_dependencies(dependencies, emit)
+            tracked_detached_exec(exec_line, base, phase, extra_env)
         finally:
             os._exit(0)
     return ""
@@ -402,7 +1186,7 @@ def run_quiet(args):
     except OSError:
         return 127
 
-def is_process_running(exec_line, base):
+def _find_process_running(exec_line, base, check_user_services):
     if not exec_line:
         return False
     cmd = clean_exec(strip_quotes(exec_line))
@@ -411,7 +1195,7 @@ def is_process_running(exec_line, base):
         return False
     cmd_base = os.path.basename(args[0])
 
-    if command_exists("systemctl") and command_exists("systemd-escape"):
+    if check_user_services and command_exists("systemctl") and command_exists("systemd-escape"):
         try:
             esc = subprocess.check_output(
                 ["systemd-escape", base.removesuffix(".desktop")],
@@ -438,6 +1222,151 @@ def is_process_running(exec_line, base):
         if run_quiet(["pgrep", "-x", cmd_base]) == 0:
             return True
         if len(cmd_base) > 15 and run_quiet(["pgrep", "-x", cmd_base[:15]]) == 0:
+            return True
+    return False
+
+def is_process_running(exec_line, base):
+    if not CHECK_PROCESS_STATUS:
+        return None
+    return _find_process_running(exec_line, base, check_user_services=True)
+
+def process_status_snapshot(entries):
+    if not entries:
+        return {}
+    if not CHECK_PROCESS_STATUS:
+        return {entry["base"]: None for entry in entries}
+
+    targets = {}
+    for entry in entries:
+        args, _, err = split_exec_command(entry.get("exec", ""))
+        targets[entry["base"]] = (
+            os.path.basename(args[0]) if args and not err else ""
+        )
+
+    try:
+        result = subprocess.run(
+            ["ps", "-e", "-o", "pid=,comm=,args="],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Could not read process status snapshot: %s", exc)
+        return {base: None for base in targets}
+    if result.returncode:
+        logger.warning(
+            "Could not read process status snapshot: %s",
+            result.stderr.strip() or f"ps exited with status {result.returncode}",
+        )
+        return {base: None for base in targets}
+
+    processes = []
+    current_pid = os.getpid()
+    for line in result.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) != 3:
+            continue
+        pid_text, comm, command_line = parts
+        if pid_text == str(current_pid) or "mdeon-autostart" in command_line:
+            continue
+        processes.append((comm, command_line))
+
+    active_units = set()
+    active_service_bases = set()
+    if targets and command_exists("systemctl") and command_exists("systemd-escape"):
+        service_bases = sorted({
+            entry["base"].removesuffix(".desktop")
+            for entry in entries
+        })
+        try:
+            units_result = subprocess.run(
+                [
+                    "systemctl", "--user", "list-units", "--type=service",
+                    "--state=active", "--no-legend", "--plain",
+                ],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=2.0,
+                check=False,
+            )
+            if units_result.returncode == 0:
+                active_units = {
+                    line.split(None, 1)[0]
+                    for line in units_result.stdout.splitlines()
+                    if line.split()
+                }
+                escaped_result = subprocess.run(
+                    ["systemd-escape", "--stdin"],
+                    input="".join(f"{base}\n" for base in service_bases),
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=2.0,
+                    check=False,
+                )
+                escaped_names = escaped_result.stdout.splitlines()
+                if escaped_result.returncode == 0 and len(escaped_names) == len(service_bases):
+                    for base, escaped in zip(service_bases, escaped_names):
+                        if (
+                            f"app-{escaped}@autostart.service" in active_units
+                            or f"{escaped}.service" in active_units
+                        ):
+                            active_service_bases.add(base)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("Could not read active user services for status: %s", exc)
+
+    statuses = {}
+    for entry in entries:
+        base = entry["base"]
+        cmd_base = targets[base]
+        if not cmd_base:
+            statuses[base] = False
+            continue
+        process_match = any(
+            cmd_base in command_line
+            or comm == cmd_base
+            or len(cmd_base) > 15 and comm == cmd_base[:15]
+            for comm, command_line in processes
+        )
+        service_match = base.removesuffix(".desktop") in active_service_bases
+        statuses[base] = process_match or service_match
+    return statuses
+
+def is_managed_process_running(exec_line, base):
+    if not exec_line:
+        return False
+    expected_args, _, err = split_exec_command(exec_line)
+    if err or not expected_args or not command_exists("pgrep"):
+        return False
+
+    cmd_base = os.path.basename(expected_args[0])
+    try:
+        output = subprocess.check_output(
+            ["pgrep", "-af", re.escape(cmd_base)],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except subprocess.CalledProcessError:
+        return False
+
+    for line in output.splitlines():
+        pid_text, separator, command_line = line.partition(" ")
+        if not separator:
+            continue
+        try:
+            if int(pid_text) == os.getpid():
+                continue
+        except ValueError:
+            continue
+        try:
+            actual_args = shlex.split(command_line)
+        except ValueError:
+            continue
+        if not actual_args or os.path.basename(actual_args[0]) != cmd_base:
+            continue
+        if actual_args[1:len(expected_args)] == expected_args[1:]:
             return True
     return False
 
@@ -484,6 +1413,129 @@ class PolkitStartLock:
                 self.file.close()
                 self.file = None
 
+class ProcessMonitorLock:
+    def __init__(self, path):
+        self.path = os.path.abspath(path)
+        self.file = None
+
+    def __enter__(self):
+        if not is_inside_dir(self.path, STATE_DIR):
+            raise RuntimeError(f"Invalid monitor lock path outside state dir: {self.path}")
+        ensure_directory_secure(STATE_DIR, private=True)
+        validate_regular_or_missing(self.path)
+
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(self.path, flags, 0o600)
+        self.file = os.fdopen(fd, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.file.close()
+            self.file = None
+            return False
+
+        self.file.seek(0)
+        self.file.truncate()
+        start_time = process_start_time(os.getpid())
+        if start_time is None:
+            raise RuntimeError("Could not verify process identity through /proc.")
+        self.file.write(f"pid={os.getpid()}\nstarttime={start_time}\n")
+        self.file.flush()
+        return True
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.file:
+            try:
+                self.file.seek(0)
+                self.file.truncate()
+                self.file.flush()
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.file.close()
+                self.file = None
+
+def process_start_time(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+    except OSError:
+        return None
+    _, separator, fields = stat.rpartition(")")
+    if not separator:
+        return None
+    values = fields.split()
+    return values[19] if len(values) > 19 else None
+
+def get_process_monitor_pid():
+    try:
+        with open(MONITOR_LOCK_FILE, "r", encoding="utf-8") as lock_file:
+            contents = lock_file.read()
+            pid_match = re.search(r"^pid=(\d+)$", contents, re.MULTILINE)
+            start_match = re.search(r"^starttime=(\d+)$", contents, re.MULTILINE)
+    except OSError:
+        return None
+    if not pid_match or not start_match:
+        return None
+
+    pid = int(pid_match.group(1))
+    try:
+        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+            return None
+    except OSError:
+        return None
+    if process_start_time(pid) != start_match.group(1):
+        return None
+    return pid
+
+def start_process_monitor():
+    active_pid = get_process_monitor_pid()
+    if active_pid:
+        return active_pid
+
+    ensure_directory_secure(STATE_DIR, private=True)
+    with open(LOG_FILE, "a", encoding="utf-8") as log_file:
+        process = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--monitor"],
+            stdin=subprocess.DEVNULL,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        active_pid = get_process_monitor_pid()
+        if active_pid:
+            return active_pid
+        if process.poll() is not None:
+            raise RuntimeError(
+                f"Process monitor exited during startup; see {LOG_FILE} for details."
+            )
+        time.sleep(0.1)
+
+    process.terminate()
+    process.wait(timeout=3)
+    raise RuntimeError(f"Timed out starting process monitor; see {LOG_FILE} for details.")
+
+def stop_process_monitor():
+    pid = get_process_monitor_pid()
+    if not pid:
+        return False
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if get_process_monitor_pid() != pid:
+            return True
+        time.sleep(0.1)
+    raise RuntimeError("Process monitor did not stop after SIGTERM.")
+
 def get_running_polkit_name():
     try:
         out = subprocess.check_output(["ps", "-xww", "-o", "pid,args="], stderr=subprocess.DEVNULL, text=True)
@@ -509,6 +1561,45 @@ def get_running_polkit_name():
             if re.search(r"polkit|policykit", word, re.IGNORECASE):
                 return os.path.basename(word)
     return "NONE RUNNING"
+
+def shorten_polkit_name(name):
+    name = os.path.basename(str(name or "")).strip()
+    if not name or name.upper() == "NONE RUNNING":
+        return "None"
+
+    known_agents = {
+        "polkit-gnome-authentication-agent-1": "GNOME",
+        "polkit-kde-authentication-agent-1": "KDE",
+        "polkit-mate-authentication-agent-1": "MATE",
+        "lxqt-policykit-agent": "LXQt",
+        "mate-polkit": "MATE",
+        "xfce-polkit": "XFCE",
+    }
+    if name.lower() in known_agents:
+        return known_agents[name.lower()]
+
+    shortened = re.sub(r"^(?:polkit-)?", "", name, flags=re.IGNORECASE)
+    shortened = re.sub(
+        r"-(?:authentication-agent|policykit-agent|polkit|agent)(?:-\d+)?$",
+        "",
+        shortened,
+        flags=re.IGNORECASE,
+    )
+    shortened = shortened.replace("-", " ").strip()
+    return shortened[:18] or name[:18]
+
+def gui_session_status(polkit_name, session_type=None, parallel=None):
+    session = (session_type or SESSION_TYPE).lower()
+    session_label = {
+        "x11": "X11",
+        "wayland": "Wayland",
+    }.get(session, session.capitalize() or "Unknown")
+    startup_order = USE_PARALLEL if parallel is None else parallel
+    order_label = "Parallel" if startup_order else "Sequential"
+    return (
+        f"Session: {session_label}  |  Startup: {order_label}  |  "
+        f"Polkit: {polkit_name}"
+    )
 
 def is_any_polkit_running():
     return get_running_polkit_name() != "NONE RUNNING"
@@ -586,6 +1677,410 @@ def should_skip_entry(base, filename):
         return True
     return False
 
+def active_default_route_interfaces():
+    interfaces = set()
+    try:
+        with open(NETWORK_ROUTE_FILE, "r", encoding="ascii") as route_file:
+            next(route_file, None)
+            for line in route_file:
+                fields = line.split()
+                if len(fields) < 4 or fields[1] != "00000000":
+                    continue
+                try:
+                    route_is_up = int(fields[3], 16) & 1
+                except ValueError:
+                    continue
+                if route_is_up:
+                    interfaces.add(fields[0])
+    except OSError:
+        pass
+
+    try:
+        with open(IPV6_NETWORK_ROUTE_FILE, "r", encoding="ascii") as route_file:
+            for line in route_file:
+                fields = line.split()
+                if (
+                    len(fields) < 10
+                    or fields[0] != "0" * 32
+                    or fields[1] != "00"
+                ):
+                    continue
+                try:
+                    route_is_up = int(fields[8], 16) & 1
+                except ValueError:
+                    continue
+                if route_is_up:
+                    interfaces.add(fields[9])
+    except OSError:
+        pass
+    return interfaces
+
+def network_interface_is_active(interface):
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", interface):
+        return False
+    interface_path = Path(SYS_CLASS_NET_DIR) / interface
+    try:
+        operstate = (interface_path / "operstate").read_text(encoding="ascii").strip()
+    except OSError:
+        return False
+    if operstate not in ("up", "unknown"):
+        return False
+    try:
+        carrier = (interface_path / "carrier").read_text(encoding="ascii").strip()
+    except OSError:
+        carrier = None
+    return carrier != "0"
+
+def active_network_interfaces():
+    return {
+        interface
+        for interface in active_default_route_interfaces()
+        if interface != "lo" and network_interface_is_active(interface)
+    }
+
+def network_interface_type(interface):
+    interface_path = Path(SYS_CLASS_NET_DIR) / interface
+    if (interface_path / "wireless").is_dir():
+        return "wifi"
+    try:
+        link_type = (interface_path / "type").read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    if link_type == "1" and (interface_path / "device").exists():
+        return "ethernet"
+    return None
+
+def host_is_valid(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return bool(
+            re.fullmatch(
+                r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
+                r"(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*",
+                host,
+            )
+        )
+
+def validate_online_condition(value, base, config_path):
+    method, separator, target = value.partition(":")
+    target = target.strip()
+    if not separator or method not in ("ping", "url") or not target:
+        raise ValueError(
+            f"Invalid require_online value in [{base}] in {config_path}: {value!r}"
+        )
+    if method == "ping":
+        if not host_is_valid(target):
+            raise ValueError(
+                f"Invalid ping host in [{base}] in {config_path}: {target!r}"
+            )
+        return method, target
+
+    try:
+        parsed_url = urllib.parse.urlsplit(target)
+        hostname = parsed_url.hostname
+        parsed_url.port
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid URL in require_online for [{base}] in {config_path}: {target!r}"
+        ) from exc
+    if (
+        parsed_url.scheme not in ("http", "https")
+        or not hostname
+        or not host_is_valid(hostname)
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+    ):
+        raise ValueError(
+            f"Invalid URL in require_online for [{base}] in {config_path}: {target!r}"
+        )
+    return method, target
+
+def online_condition_is_met(condition):
+    method, target = condition
+    if method == "ping":
+        ping = shutil.which("ping")
+        if not ping:
+            return False
+        try:
+            result = subprocess.run(
+                [ping, "-n", "-c", "1", "-W", "2", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+
+    request = urllib.request.Request(target, method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=3.0):
+            return True
+    except urllib.error.HTTPError:
+        return True
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+def network_conditions_met(network_rules):
+    if not network_rules:
+        return True
+
+    interfaces = set()
+    if network_rules.get("require_network") or network_rules.get("require_connection"):
+        interfaces = active_network_interfaces()
+        if network_rules.get("require_network") and not interfaces:
+            return False
+
+    online_condition = network_rules.get("require_online")
+    if online_condition and not online_condition_is_met(online_condition):
+        return False
+
+    required_connection = network_rules.get("require_connection")
+    if required_connection:
+        if not any(
+            network_interface_type(interface) == required_connection
+            for interface in interfaces
+        ):
+            return False
+    return True
+
+def network_rule_description(network_rules):
+    descriptions = []
+    if network_rules.get("require_network"):
+        descriptions.append("an active default-route network")
+    if "require_online" in network_rules:
+        method, target = network_rules["require_online"]
+        if method == "url":
+            target = urllib.parse.urlsplit(target).hostname or "configured URL"
+        descriptions.append(f"{method} check to {target}")
+    if network_rules.get("require_connection"):
+        descriptions.append(f"a {network_rules['require_connection']} connection")
+    return " and ".join(descriptions)
+
+def load_external_dependencies(path=None):
+    config_path = Path(path or DEPENDENCIES_FILE)
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        with config_path.open("r", encoding="utf-8") as config_file:
+            parser.read_file(config_file)
+    except FileNotFoundError:
+        return {}
+
+    dependencies = {}
+    allowed_options = {
+        "wait_for_dbus",
+        "wait_for_process",
+        "timeout",
+        "require_network",
+        "require_online",
+        "require_connection",
+    }
+    for base in parser.sections():
+        if os.path.basename(base) != base or not base.endswith(".desktop"):
+            raise ValueError(f"Invalid autostart entry section in {config_path}: [{base}]")
+        options = dict(parser.items(base))
+        unknown = set(options) - allowed_options
+        if unknown:
+            raise ValueError(
+                f"Unknown option(s) in [{base}] in {config_path}: "
+                + ", ".join(sorted(unknown))
+            )
+
+        entry_dependencies = {}
+        dbus_name = options.get("wait_for_dbus", "").strip()
+        if dbus_name:
+            bus = "session"
+            if dbus_name.startswith(("session:", "system:")):
+                bus, dbus_name = dbus_name.split(":", 1)
+            if len(dbus_name) > 255 or not re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_][A-Za-z0-9_-]*)+",
+                dbus_name,
+            ):
+                raise ValueError(
+                    f"Invalid wait_for_dbus name in [{base}] in {config_path}: "
+                    f"{dbus_name!r}"
+                )
+            entry_dependencies["wait_for_dbus"] = (bus, dbus_name)
+
+        process_name = options.get("wait_for_process", "").strip()
+        if process_name:
+            process_name = os.path.basename(process_name)
+            if not re.fullmatch(r"[A-Za-z0-9_.+-]+", process_name):
+                raise ValueError(
+                    f"Invalid wait_for_process name in [{base}] in {config_path}: "
+                    f"{process_name!r}"
+                )
+            entry_dependencies["wait_for_process"] = process_name
+
+        timeout_value = options.get("timeout", str(DEPENDENCY_DEFAULT_TIMEOUT))
+        try:
+            timeout = float(timeout_value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid timeout in [{base}] in {config_path}: {timeout_value!r}"
+            ) from exc
+        if not 0 < timeout <= DEPENDENCY_MAX_TIMEOUT:
+            raise ValueError(
+                f"timeout in [{base}] in {config_path} must be greater than 0 "
+                f"and at most {DEPENDENCY_MAX_TIMEOUT:g} seconds."
+            )
+        entry_dependencies["timeout"] = timeout
+        network_rules = {}
+        require_network = options.get("require_network", "").strip().lower()
+        if require_network not in ("", "true", "false"):
+            raise ValueError(
+                f"require_network in [{base}] in {config_path} must be true or false."
+            )
+        if require_network == "true":
+            network_rules["require_network"] = True
+
+        require_online = options.get("require_online", "").strip()
+        if require_online:
+            network_rules["require_online"] = validate_online_condition(
+                require_online,
+                base,
+                config_path,
+            )
+
+        require_connection = options.get("require_connection", "").strip().lower()
+        if require_connection:
+            if require_connection not in ("ethernet", "wifi"):
+                raise ValueError(
+                    f"require_connection in [{base}] in {config_path} must be "
+                    "ethernet or wifi."
+                )
+            network_rules["require_connection"] = require_connection
+        if network_rules:
+            entry_dependencies["network"] = network_rules
+        if not any(
+            key in entry_dependencies for key in ("wait_for_dbus", "wait_for_process", "network")
+        ):
+            raise ValueError(
+                f"Section [{base}] in {config_path} must specify a dependency "
+                "or network condition."
+            )
+        dependencies[base] = entry_dependencies
+    return dependencies
+
+def dbus_name_has_owner(bus, name):
+    gdbus = shutil.which("gdbus")
+    if gdbus:
+        args = [
+            gdbus,
+            "call",
+            f"--{bus}",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            name,
+        ]
+        try:
+            result = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0 and bool(
+            re.search(r"\(\s*true\s*,?\s*\)", result.stdout)
+        )
+
+    dbus_send = shutil.which("dbus-send")
+    if not dbus_send:
+        return False
+    args = [
+        dbus_send,
+        f"--{bus}",
+        "--print-reply",
+        "--dest=org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.NameHasOwner",
+        f"string:{name}",
+    ]
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and bool(
+        re.search(r"\bboolean\s+true\b", result.stdout)
+    )
+
+def process_name_is_running(name):
+    if not command_exists("pgrep"):
+        return False
+    if run_quiet(["pgrep", "-x", name]) == 0:
+        return True
+    return len(name) > 15 and run_quiet(["pgrep", "-x", name[:15]]) == 0
+
+def dependency_description(dependencies):
+    descriptions = []
+    if "wait_for_dbus" in dependencies:
+        bus, name = dependencies["wait_for_dbus"]
+        descriptions.append(f"{bus} D-Bus name {name}")
+    if "wait_for_process" in dependencies:
+        descriptions.append(f"process {dependencies['wait_for_process']}")
+    return " and ".join(descriptions)
+
+def wait_for_dependencies(dependencies, emit=None):
+    if not dependencies:
+        return True
+    if emit is None:
+        emit = logger.info
+
+    unavailable_tools = []
+    if "wait_for_dbus" in dependencies and not (
+        shutil.which("gdbus") or shutil.which("dbus-send")
+    ):
+        unavailable_tools.append("gdbus or dbus-send")
+    if "wait_for_process" in dependencies and not command_exists("pgrep"):
+        unavailable_tools.append("pgrep")
+    if unavailable_tools:
+        emit(
+            "[WAIT] Cannot check dependencies because required command(s) "
+            f"are unavailable: {', '.join(unavailable_tools)}; launching anyway."
+        )
+        return False
+
+    description = dependency_description(dependencies)
+    timeout = dependencies["timeout"]
+    emit(f"[WAIT] Waiting up to {timeout:g}s for {description}")
+    deadline = time.monotonic() + timeout
+    while True:
+        ready = True
+        dbus_dependency = dependencies.get("wait_for_dbus")
+        if dbus_dependency and not dbus_name_has_owner(*dbus_dependency):
+            ready = False
+        process_dependency = dependencies.get("wait_for_process")
+        if process_dependency and not process_name_is_running(process_dependency):
+            ready = False
+        if ready:
+            emit(f"[WAIT] Dependency ready for {description}")
+            return True
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            emit(
+                f"[WAIT] Timed out waiting for {description}; "
+                "launching anyway as configured."
+            )
+            return False
+        time.sleep(min(DEPENDENCY_POLL_SECONDS, remaining))
+
 def collect_entries():
     global ENTRY_FILE
     ENTRY_FILE = {}
@@ -602,6 +2097,7 @@ def collect_entries():
     return ENTRY_FILE
 
 def execute_entries():
+    global SESSION_ID
     collect_entries()
     dry_lines = []
 
@@ -609,16 +2105,32 @@ def execute_entries():
         if DRY_RUN:
             dry_lines.append(line)
         else:
-            ensure_directory_secure(STATE_DIR, private=True)
-            with open(LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+            append_session_message(line)
 
     if not DRY_RUN:
+        SESSION_ID = uuid.uuid4().hex
         ensure_directory_secure(STATE_DIR, private=True)
         with open(LOG_FILE, "w", encoding="utf-8") as f:
             f.write(f"--- Session Start {time.ctime()} ---\n")
             f.write(f"Mode: {'Parallel' if USE_PARALLEL else 'Sequential'}\n")
+        reset_structured_events()
+        append_structured_event(
+            "session_start",
+            mode="parallel" if USE_PARALLEL else "sequential",
+            environment=safe_session_environment(),
+        )
 
+    try:
+        active_profile = get_active_profile()
+        disabled_entries = load_profile_disabled_entries(active_profile)
+        external_dependencies = load_external_dependencies()
+    except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+        message = f"[CONFIG] ERROR loading startup configuration: {exc}"
+        emit(message)
+        logger.error("%s", message)
+        return "\n".join(dry_lines) if DRY_RUN else ""
+
+    emit(f"[PROFILE] Active profile for this session: {active_profile}")
     ensure_one_polkit_started(emit)
 
     phase_map = {}
@@ -626,13 +2138,29 @@ def execute_entries():
         df = DesktopFile(filename)
         if not df.enabled() or should_skip_entry(base, filename):
             continue
+        if base in disabled_entries:
+            emit(
+                f"[SKIP][Profile] {base}: Disabled in active profile "
+                f"'{active_profile}'."
+            )
+            continue
         cmd = clean_exec(strip_quotes(df.get("Exec", "")))
         if not cmd:
             continue
+        configured_rules = external_dependencies.get(base, {})
+        wait_dependencies = {
+            key: value
+            for key, value in configured_rules.items()
+            if key in ("wait_for_dbus", "wait_for_process")
+        }
+        if wait_dependencies:
+            wait_dependencies["timeout"] = configured_rules["timeout"]
         phase_map[base] = {
             "phase": df.get("X-GNOME-Autostart-Phase", "Application") or "Application",
             "delay": df.get("X-GNOME-Autostart-Delay", "0") or "0",
             "cmd": cmd,
+            "dependencies": wait_dependencies,
+            "network": configured_rules.get("network", {}),
         }
 
     phases = ["Initialization", "WindowManager", "Panel", "Desktop", "Application"]
@@ -641,21 +2169,171 @@ def execute_entries():
             item = phase_map[base]
             if item["phase"] != phase:
                 continue
+            reap_exit_watchers()
             delay, cmd = item["delay"], item["cmd"]
             if DRY_RUN:
-                emit(f"[{phase}] Delay:{delay}s | {base} -> {cmd}")
+                details = f"[{phase}] Delay:{delay}s"
+                dependencies = item["dependencies"]
+                if dependencies:
+                    details += (
+                        f" | Wait:{dependency_description(dependencies)} "
+                        f"(timeout:{dependencies['timeout']:g}s; launch anyway)"
+                    )
+                network_rules = item["network"]
+                if network_rules:
+                    details += (
+                        f" | Network:{network_rule_description(network_rules)} "
+                        "(skip if unmet)"
+                    )
+                emit(f"{details} | {base} -> {cmd}")
             else:
                 emit(f"[EXEC][{phase}] Starting {base}")
                 if USE_PARALLEL:
-                    err = delayed_detached_exec(cmd, delay)
+                    err = delayed_detached_exec(
+                        cmd,
+                        delay,
+                        dependencies=item["dependencies"],
+                        emit=emit,
+                        network_rules=item["network"],
+                        base=base,
+                        phase=phase,
+                    )
                 else:
                     time.sleep(parse_delay(delay))
-                    err = detached_exec(cmd)
+                    if item["network"] and not network_conditions_met(item["network"]):
+                        emit(
+                            f"[SKIP][{phase}] {base}: Network condition not met "
+                            f"({network_rule_description(item['network'])})."
+                        )
+                        continue
+                    wait_for_dependencies(item["dependencies"], emit)
+                    err = tracked_detached_exec(cmd, base, phase)
                     time.sleep(0.2)
                 if err:
                     emit(f"[EXEC][{phase}] ERROR {base}: {err}")
 
+    reap_exit_watchers()
     return "\n".join(dry_lines) if DRY_RUN else ""
+
+def collect_monitored_entries(profile_name=None):
+    collect_entries()
+    try:
+        profile_name = profile_name or get_active_profile()
+        disabled_entries = load_profile_disabled_entries(profile_name)
+    except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+        logger.error("Could not load the active profile for process monitoring: %s", exc)
+        return {}
+    monitored = {}
+    for base, filename in ENTRY_FILE.items():
+        df = DesktopFile(filename)
+        if not df.enabled() or base in disabled_entries:
+            continue
+        if df.get("X-MDEON-Autostart-Monitor", "").lower() != "true":
+            continue
+        if should_skip_entry(base, filename):
+            continue
+
+        exec_line = clean_exec(strip_quotes(df.get("Exec", "")))
+        args, _, err = split_exec_command(exec_line)
+        if err or not args:
+            logger.warning("Skipping monitored entry %s: %s", base, err or "missing executable")
+            continue
+        monitored[base] = {"exec": exec_line}
+    return monitored
+
+def monitor_autostart_entries(stop_event):
+    states = {}
+    try:
+        monitor_profile = get_active_profile()
+    except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+        logger.error("Could not load the active profile for process monitoring: %s", exc)
+        return
+    while not stop_event.is_set():
+        entries = collect_monitored_entries(monitor_profile)
+        now = time.monotonic()
+
+        for base in states.keys() - entries.keys():
+            states.pop(base)
+
+        for base, entry in entries.items():
+            state = states.get(base)
+            if state is None or state["exec"] != entry["exec"]:
+                state = {
+                    "exec": entry["exec"],
+                    "attempts": 0,
+                    "retry_at": now,
+                    "running_since": None,
+                    "armed": False,
+                    "exhausted": False,
+                }
+                states[base] = state
+            running = is_managed_process_running(entry["exec"], base)
+            if running:
+                state["armed"] = True
+                if state["running_since"] is None:
+                    state["running_since"] = now
+                elif now - state["running_since"] >= MONITOR_STABLE_SECONDS:
+                    state["attempts"] = 0
+                    state["exhausted"] = False
+                continue
+
+            if state["running_since"] is not None:
+                logger.warning("Monitored entry stopped: %s", base)
+                state["running_since"] = None
+                state["retry_at"] = now
+
+            if not state["armed"] or state["exhausted"] or now < state["retry_at"]:
+                continue
+            if state["attempts"] >= MONITOR_RESTART_LIMIT:
+                logger.error(
+                    "Restart limit reached for %s (%d attempts).",
+                    base,
+                    MONITOR_RESTART_LIMIT,
+                )
+                state["exhausted"] = True
+                continue
+
+            attempt = state["attempts"] + 1
+            error = detached_exec(entry["exec"])
+            state["attempts"] = attempt
+            delay = min(
+                MONITOR_RESTART_BASE_SECONDS * (2 ** (attempt - 1)),
+                MONITOR_RESTART_MAX_SECONDS,
+            )
+            state["retry_at"] = now + max(MONITOR_START_GRACE_SECONDS, delay)
+            if error:
+                logger.error("Could not start monitored entry %s: %s", base, error)
+            else:
+                logger.warning(
+                    "Restarting monitored entry %s (attempt %d/%d).",
+                    base,
+                    attempt,
+                    MONITOR_RESTART_LIMIT,
+                )
+
+        stop_event.wait(MONITOR_POLL_SECONDS)
+
+def run_process_monitor():
+    with ProcessMonitorLock(MONITOR_LOCK_FILE) as acquired:
+        if not acquired:
+            logger.info("Process monitor is already running.")
+            return 0
+        if not collect_monitored_entries():
+            logger.error("No enabled autostart entries are marked for monitoring.")
+            return 1
+        if not command_exists("pgrep"):
+            logger.error("Process monitoring requires pgrep, but it was not found.")
+            return 1
+
+        stop_event = threading.Event()
+        previous_sigterm = signal.signal(signal.SIGTERM, lambda _signum, _frame: stop_event.set())
+        logger.info("Process monitor started.")
+        try:
+            monitor_autostart_entries(stop_event)
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+            logger.info("Process monitor stopped.")
+    return 0
 
 # ----------------------------------------------------------------------
 # Pure Cairo Interactive Application UI
@@ -668,14 +2346,38 @@ class CairoAutostartManager:
         self.height = height
         self.flush_cb = flush_cb
 
-        # Page state: "MAIN" (GTK MainWindow) or "MANAGE" (GTK ManageEntriesWindow)
+        # Pages are rendered in one Cairo canvas with persistent sidebar navigation.
         self.page = "MAIN"
+        self.sidebar_width = 168
+        self.content_left = 188
+        self.content_right = 20
+        self.row_height = 48
+        self.nav_rects = []
+        self.profile_pill_rect = None
+        self.next_live_refresh = time.monotonic() + UI_STATUS_REFRESH_SECONDS
+        self.polkit_name = shorten_polkit_name(get_running_polkit_name())
 
         # Manage view state
         self.entries = []
+        self.visible_entries = []
         self.selected_idx = -1
         self.scroll_offset = 0
-        self.row_height = 36
+        self.editing_profile = None
+        self.profile_error = ""
+        self.active_profile_error = ""
+        self.search_text = ""
+        self.search_focused = False
+        self.entry_filter = "All"
+        self.entry_sort = "Name"
+        self.filter_rects = []
+        self.search_rect = None
+        self.log_text = ""
+        self.log_search_text = ""
+        self.log_search_focused = False
+        self.log_scroll = 0
+        self.log_search_rect = None
+        self.log_action_rects = []
+        self.context_entry = None
 
         # Scrollbar interaction state
         self.is_dragging_scrollbar = False
@@ -716,28 +2418,124 @@ class CairoAutostartManager:
     def refresh(self, select_base=None, redraw=True):
         collect_entries()
         self.entries = []
-        new_sel = -1
+        disabled_entries = set()
+        self.profile_error = ""
+        if self.editing_profile:
+            try:
+                disabled_entries = load_profile_disabled_entries(self.editing_profile)
+            except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+                self.profile_error = str(exc)
+                logger.error("Could not load profile %s: %s", self.editing_profile, exc)
+        entry_events = current_session_events()
+        try:
+            dependency_rules = load_external_dependencies()
+        except (OSError, configparser.Error, ValueError) as exc:
+            dependency_rules = {}
+            logger.error("Could not load dependency metadata for the UI: %s", exc)
 
-        for idx, base in enumerate(sorted(ENTRY_FILE.keys())):
+        for base in sorted(ENTRY_FILE.keys()):
             fn = ENTRY_FILE[base]
             df = DesktopFile(fn)
+            matching_events = [
+                event for event in entry_events
+                if event.get("entry") == base
+            ]
+            errors = [
+                event for event in matching_events
+                if event.get("event") in ("app_crash", "launch_error", "watcher_error")
+            ]
+            skipped = any(
+                event.get("event") == "entry_skipped"
+                for event in matching_events
+            )
+            configured_rules = dependency_rules.get(base, {})
             self.entries.append({
                 "base": base,
                 "file": fn,
                 "name": df.get("Name", base),
                 "exec": clean_exec(strip_quotes(df.get("Exec", ""))),
                 "enabled": df.enabled(),
-                "running": is_process_running(df.get("Exec", ""), base),
+                "running": None,
+                "monitor": df.get("X-MDEON-Autostart-Monitor", "").lower() == "true",
                 "is_user": is_inside_dir(fn, USER_DIR),
-                "skipped": should_skip_entry(base, fn)
+                "skipped": should_skip_entry(base, fn) or skipped,
+                "profile_allowed": base not in disabled_entries,
+                "phase": df.get("X-GNOME-Autostart-Phase", "Application") or "Application",
+                "delay": parse_delay(df.get("X-GNOME-Autostart-Delay", "0")),
+                "network": configured_rules.get("network", {}),
+                "error": errors[-1] if errors else None,
             })
-            if select_base and base == select_base:
-                new_sel = idx
+        status_by_entry = process_status_snapshot(self.entries)
+        for entry in self.entries:
+            entry["running"] = status_by_entry[entry["base"]]
 
-        if new_sel != -1:
-            self.selected_idx = new_sel
+        self._filter_entries()
+        if select_base:
+            self.selected_idx = next(
+                (
+                    index for index, entry in enumerate(self.visible_entries)
+                    if entry["base"] == select_base
+                ),
+                -1,
+            )
+        elif self.selected_idx >= len(self.visible_entries):
+            self.selected_idx = len(self.visible_entries) - 1
 
         if redraw:
+            self.redraw()
+
+    def _active_profile_for_display(self):
+        try:
+            profile_name = get_active_profile()
+        except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+            message = str(exc)
+            if message != self.active_profile_error:
+                logger.error("Could not read the active profile: %s", exc)
+            self.active_profile_error = message
+            return "invalid (select a profile)"
+        self.active_profile_error = ""
+        return profile_name
+
+    def refresh_live_status_if_due(self):
+        now = time.monotonic()
+        if now < self.next_live_refresh:
+            return
+        self.next_live_refresh = now + UI_STATUS_REFRESH_SECONDS
+        statuses = process_status_snapshot(self.entries)
+        events = current_session_events()
+        errors_by_entry = {}
+        skipped_entries = set()
+        for event in events:
+            base = event.get("entry")
+            if event.get("event") in ("app_crash", "launch_error", "watcher_error"):
+                errors_by_entry[base] = event
+            elif event.get("event") == "entry_skipped":
+                skipped_entries.add(base)
+
+        changed = False
+        for entry in self.entries:
+            running = statuses[entry["base"]]
+            error = errors_by_entry.get(entry["base"])
+            skipped = entry["skipped"] or entry["base"] in skipped_entries
+            if (
+                entry["running"] != running
+                or entry["error"] != error
+                or entry["skipped"] != skipped
+            ):
+                entry["running"] = running
+                entry["error"] = error
+                entry["skipped"] = skipped
+                changed = True
+        polkit_name = shorten_polkit_name(get_running_polkit_name())
+        if self.polkit_name != polkit_name:
+            self.polkit_name = polkit_name
+            changed = True
+        if self.page == "LOGS":
+            previous_log = self.log_text
+            self._refresh_logs(redraw=False)
+            changed = changed or self.log_text != previous_log
+        if changed:
+            self._filter_entries()
             self.redraw()
 
     # ------------------------------------------------------------------
@@ -748,10 +2546,18 @@ class CairoAutostartManager:
         cr.set_source_rgb(*self.c_bg)
         cr.paint()
 
+        self._draw_sidebar(cr)
+        self._draw_header(cr)
         if self.page == "MAIN":
             self._draw_main_window(cr)
         elif self.page == "MANAGE":
             self._draw_manage_window(cr)
+        elif self.page == "PROFILES":
+            self._draw_profiles_page(cr)
+        elif self.page == "LOGS":
+            self._draw_logs_page(cr)
+        elif self.page == "SETTINGS":
+            self._draw_settings_page(cr)
 
         if self.modal_type is not None:
             self._draw_modal(cr)
@@ -759,85 +2565,282 @@ class CairoAutostartManager:
         self.surface.flush()
         self.flush_cb()
 
-    def _draw_main_window(self, cr):
-        # Header
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(18.0)
-        cr.set_source_rgb(*self.c_text)
-        cr.move_to(36, 45)
-        cr.show_text("MDEON Autostart Manager")
-
-        mode = "PARALLEL" if USE_PARALLEL else "SEQUENTIAL"
-        desktop_name = os.environ.get("XDG_CURRENT_DESKTOP", "Generic")
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-        cr.set_font_size(12.0)
-        cr.set_source_rgb(*self.c_dim)
-        cr.move_to(36, 72)
-        cr.show_text(f"Desktop: {desktop_name} | Mode: {mode}")
-
-        # Separator
+    def _draw_sidebar(self, cr):
+        cr.set_source_rgb(0.10, 0.10, 0.11)
+        cr.rectangle(0, 0, self.sidebar_width, self.height)
+        cr.fill()
         cr.set_source_rgb(*self.c_border)
-        cr.set_line_width(1.0)
-        cr.move_to(36, 88)
-        cr.line_to(self.width - 36, 88)
+        cr.move_to(self.sidebar_width - 1, 0)
+        cr.line_to(self.sidebar_width - 1, self.height)
         cr.stroke()
 
-        # 8 Large Dashboard Action Buttons (exact match to GTK MainWindow)
-        self.main_buttons = [
-            (1, "1  Manage Entries  (Toggle/Edit/Status)", self._nav_manage),
-            (2, f"2  Toggle Startup Mode  (Current: {mode})", self._toggle_mode),
-            (3, "3  Add New Entry", self._prompt_add_entry),
-            (4, "4  Delete User Entry", self._prompt_delete_entry),
-            (5, "5  Execute Session Now", self._action_execute_session),
-            (6, "6  Dry Run View  (Phase breakdown)", self._action_dry_run),
-            (7, "7  Show Manual  (README)", self._action_show_manual),
-            (8, "8  Exit", lambda: sys.exit(0)),
-        ]
-
-        btn_x = 36
-        btn_w = self.width - 72
-        btn_h = 40
-        start_y = 104
-        gap = 12
-
-        self.main_btn_rects = []
-        for idx, (num, label, cb) in enumerate(self.main_buttons):
-            by = start_y + idx * (btn_h + gap)
-            # Button BG
-            cr.set_source_rgb(*self.c_card)
-            cr.rectangle(btn_x, by, btn_w, btn_h)
-            cr.fill()
-            cr.set_source_rgb(*self.c_border)
-            cr.rectangle(btn_x, by, btn_w, btn_h)
-            cr.stroke()
-
-            # Button Text
-            cr.set_source_rgb(*self.c_text)
-            cr.set_font_size(13.0)
-            cr.move_to(btn_x + 16, by + 25)
-            cr.show_text(label)
-
-            self.main_btn_rects.append((btn_x, by, btn_w, btn_h, cb))
-
-    def _draw_manage_window(self, cr):
-        # Header / Status
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         cr.set_font_size(15.0)
         cr.set_source_rgb(*self.c_text)
-        cr.move_to(24, 32)
-        cr.show_text(f"Current Polkit: {get_running_polkit_name()}")
+        cr.move_to(16, 34)
+        cr.show_text("MDEON")
+        cr.set_font_size(10.0)
+        cr.set_source_rgb(*self.c_dim)
+        cr.move_to(16, 51)
+        cr.show_text("AUTOSTART")
+
+        navigation = [
+            ("MAIN", "Dashboard"),
+            ("MANAGE", "Manage Entries"),
+            ("PROFILES", "Profiles"),
+            ("LOGS", "Logs / Diagnostics"),
+            ("SETTINGS", "Settings"),
+        ]
+        self.nav_rects = []
+        for index, (page, label) in enumerate(navigation):
+            x, y, w, h = 10, 76 + index * 44, self.sidebar_width - 20, 36
+            if self.page == page:
+                cr.set_source_rgb(*self.c_accent)
+            else:
+                cr.set_source_rgb(0.14, 0.14, 0.15)
+            cr.rectangle(x, y, w, h)
+            cr.fill()
+            cr.set_source_rgb(*self.c_text if self.page == page else self.c_dim)
+            cr.set_font_size(11.0)
+            cr.move_to(x + 10, y + 23)
+            cr.show_text(label)
+            self.nav_rects.append((x, y, w, h, page))
+
+        cr.set_source_rgb(*self.c_dim)
+        cr.set_font_size(9.0)
+        cr.move_to(12, self.height - 18)
+        cr.show_text("Init-agnostic session tools")
+
+    def _draw_header(self, cr):
+        x = self.content_left + 20
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        compact = self.width < 760
+        cr.set_font_size(14.0 if compact else 16.0)
+        cr.set_source_rgb(*self.c_text)
+        cr.move_to(x, 32)
+        cr.show_text("MDEON Autostart Manager")
+
+        running = sum(entry["running"] is True for entry in self.entries)
+        idle = sum(entry["running"] is False for entry in self.entries)
+        unchecked = sum(entry["running"] is None for entry in self.entries)
+        errors = sum(entry["error"] is not None for entry in self.entries)
+        profile_text = self._active_profile_for_display()
+
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(10.5)
+        cr.set_source_rgb(*self.c_dim)
+        cr.move_to(x, 72 if compact else 52)
+        if compact:
+            status_text = gui_session_status(self.polkit_name)
+        else:
+            desktop = os.environ.get("XDG_CURRENT_DESKTOP", "Generic")
+            cr.show_text(f"Desktop: {desktop}  |  Session: {SESSION_TYPE.title()}")
+            cr.move_to(x, 72)
+            status_text = gui_session_status(self.polkit_name).replace(
+                f"Session: {SESSION_TYPE.title()}  |  ",
+                "",
+                1,
+            )
+        cr.show_text(status_text[:72])
+
+        pill_x = self.content_left + 20 if compact else self.width - 318
+        pill_y = 38 if compact else 17
+        pill_w = 140 if compact else 150
+        pill_h = 30
+        cr.set_source_rgb(*self.c_card)
+        cr.rectangle(pill_x, pill_y, pill_w, pill_h)
+        cr.fill()
+        cr.set_source_rgb(*self.c_border)
+        cr.rectangle(pill_x, pill_y, pill_w, pill_h)
+        cr.stroke()
+        cr.set_source_rgb(*self.c_text)
+        cr.set_font_size(10.0)
+        cr.move_to(pill_x + 9, pill_y + 19)
+        cr.show_text(f"Profile: {profile_text[:15]} v")
+        self.profile_pill_rect = (pill_x, pill_y, pill_w, pill_h)
+
+        badge_x = pill_x + pill_w + 8 if compact else self.width - 158
+        badge_w = 140 if compact else 148
+        badge_text = f"{running} run | {idle} idle | {errors} err"
+        if unchecked:
+            badge_text += f" | {unchecked} ?"
+        cr.set_source_rgb(*(self.c_red if errors else self.c_green))
+        cr.rectangle(badge_x, pill_y, badge_w, pill_h)
+        cr.fill()
+        cr.set_source_rgb(1, 1, 1)
+        cr.set_font_size(9.5)
+        cr.move_to(badge_x + 7, pill_y + 19)
+        cr.show_text(badge_text[:24])
+
+        cr.set_source_rgb(*self.c_border)
+        cr.move_to(self.content_left + 16, 84)
+        cr.line_to(self.width - 16, 84)
+        cr.stroke()
+
+    def _draw_main_window(self, cr):
+        mode = "PARALLEL" if USE_PARALLEL else "SEQUENTIAL"
+        monitor_state = "ON" if get_process_monitor_pid() else "OFF"
+        x = self.content_left + 20
+        w = self.width - x - 20
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(17.0)
+        cr.set_source_rgb(*self.c_text)
+        cr.move_to(x, 118)
+        cr.show_text("Session overview")
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(11.0)
+        cr.set_source_rgb(*self.c_dim)
+        cr.move_to(x, 138)
+        cr.show_text("Profile selections apply to your next login.")
+
+        cards = [
+            ("Autostart entries", str(len(self.entries))),
+            ("Running", str(sum(entry["running"] is True for entry in self.entries))),
+            ("Errors", str(sum(entry["error"] is not None for entry in self.entries))),
+        ]
+        card_w = (w - 20) // 3
+        for index, (title, value) in enumerate(cards):
+            bx = x + index * (card_w + 10)
+            cr.set_source_rgb(*self.c_card)
+            cr.rectangle(bx, 163, card_w, 76)
+            cr.fill()
+            cr.set_source_rgb(*self.c_border)
+            cr.rectangle(bx, 163, card_w, 76)
+            cr.stroke()
+            cr.set_source_rgb(*self.c_dim)
+            cr.set_font_size(10.0)
+            cr.move_to(bx + 12, 187)
+            cr.show_text(title)
+            cr.set_source_rgb(*self.c_text)
+            cr.set_font_size(22.0)
+            cr.move_to(bx + 12, 222)
+            cr.show_text(value)
+
+        cr.set_source_rgb(*self.c_text)
+        cr.set_font_size(12.0)
+        cr.move_to(x, 271)
+        cr.show_text(f"Startup mode: {mode}   |   Monitor: {monitor_state}")
+
+        self.main_buttons = [
+            ("Manage Entries", self._nav_manage),
+            ("Manage Startup Profiles", self._nav_profiles),
+            ("View Logs & Diagnostics", self._nav_logs),
+            ("Startup Settings", self._nav_settings),
+            ("Add New Entry", self._prompt_add_entry),
+            ("Execute Session Now", self._action_execute_session),
+            ("Dry Run", self._action_dry_run),
+            ("Export Diagnostics", self._action_export_diagnostics),
+            ("Show Help", self._action_show_manual),
+        ]
+        start_y = 296
+        gap = 8
+        btn_h = min(36, (self.height - start_y - 20 - gap * 4) // 5)
+        self.main_btn_rects = []
+        for idx, (label, cb) in enumerate(self.main_buttons):
+            col = idx // 5
+            row = idx % 5
+            bx = x + col * (card_w + 10)
+            bw = card_w
+            by = start_y + row * (btn_h + gap)
+            cr.set_source_rgb(*self.c_card)
+            cr.rectangle(bx, by, bw, btn_h)
+            cr.fill()
+            cr.set_source_rgb(*self.c_border)
+            cr.rectangle(bx, by, bw, btn_h)
+            cr.stroke()
+            cr.set_source_rgb(*self.c_text)
+            cr.set_font_size(10.5)
+            cr.move_to(bx + 10, by + (btn_h + 10) / 2)
+            cr.show_text(label[:26])
+            self.main_btn_rects.append((bx, by, bw, btn_h, cb))
+
+    def _draw_manage_window(self, cr):
+        x = self.content_left + 20
+        width = self.width - x - 20
+
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(15.0)
+        cr.set_source_rgb(*self.c_text)
+        cr.move_to(x, 110)
+        if self.editing_profile:
+            cr.show_text(f"Editing Startup Profile: {self.editing_profile}")
+        else:
+            cr.show_text("Manage Autostart Entries")
 
         cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
         cr.set_font_size(11.0)
         cr.set_source_rgb(*self.c_dim)
-        cr.move_to(24, 52)
-        cr.show_text("Switch ON = enabled at login. Switch OFF = disabled. Double-click row to edit. ● running  ○ idle")
+        cr.move_to(x, 128)
+        if self.editing_profile:
+            status_hint = (
+                "Profile ON allows XDG-enabled entries; OFF suppresses them."
+            )
+            if self.profile_error:
+                status_hint = f"Profile error: {self.profile_error}"
+        else:
+            status_hint = (
+                "Right-click an entry for actions. "
+                "● running  ○ idle"
+                if CHECK_PROCESS_STATUS
+                else "Right-click an entry for actions. Status not checked."
+            )
+        cr.show_text(status_hint[:100])
+
+        sx, sy, sh = x, 140, 28
+        sw = width - 190
+        cr.set_source_rgb(0.12, 0.12, 0.13)
+        cr.rectangle(sx, sy, sw, sh)
+        cr.fill()
+        cr.set_source_rgb(*self.c_accent if self.search_focused else self.c_border)
+        cr.rectangle(sx, sy, sw, sh)
+        cr.stroke()
+        cr.set_source_rgb(*self.c_dim)
+        cr.set_font_size(10.5)
+        search_label = self.search_text or "Search apps, commands, or filenames..."
+        cr.move_to(sx + 9, sy + 18)
+        cr.show_text((search_label + ("|" if self.search_focused else ""))[:70])
+        self.search_rect = (sx, sy, sw, sh)
+
+        self.filter_rects = []
+        filter_options = ["All", "User", "Running", "Skipped", "Errors"]
+        fy = 174
+        fx = x
+        for filter_name in filter_options:
+            fw = max(48, int(cr.text_extents(filter_name).width + 20))
+            cr.set_source_rgb(
+                *(self.c_accent if self.entry_filter == filter_name else self.c_card)
+            )
+            cr.rectangle(fx, fy, fw, 24)
+            cr.fill()
+            cr.set_source_rgb(*self.c_border)
+            cr.rectangle(fx, fy, fw, 24)
+            cr.stroke()
+            cr.set_source_rgb(*self.c_text)
+            cr.set_font_size(10.0)
+            cr.move_to(fx + 10, fy + 16)
+            cr.show_text(filter_name)
+            self.filter_rects.append((fx, fy, fw, 24, filter_name))
+            fx += fw + 6
+
+        sort_label = f"Sort: {self.entry_sort}"
+        sort_w = 116
+        sort_x = self.width - sort_w - 22
+        cr.set_source_rgb(*self.c_card)
+        cr.rectangle(sort_x, fy, sort_w, 24)
+        cr.fill()
+        cr.set_source_rgb(*self.c_border)
+        cr.rectangle(sort_x, fy, sort_w, 24)
+        cr.stroke()
+        cr.set_source_rgb(*self.c_text)
+        cr.move_to(sort_x + 8, fy + 16)
+        cr.show_text(sort_label)
+        self.sort_rect = (sort_x, fy, sort_w, 24)
 
         # List Area Dimensions
-        list_x = 24
-        list_y = 66
-        list_w = self.width - 48
-        list_h = self.height - 132
+        list_x = x
+        list_y = 208
+        list_w = width
+        list_h = self.height - 280
 
         # Draw List Container
         cr.set_source_rgb(*self.c_card)
@@ -848,80 +2851,103 @@ class CairoAutostartManager:
         cr.stroke()
 
         # Rows
-        visible_rows = list_h // self.row_height
+        visible_rows = max(1, list_h // self.row_height)
         cr.save()
         cr.rectangle(list_x, list_y, list_w - 18, list_h)
         cr.clip()
 
         self.manage_row_rects = []
-        for idx, it in enumerate(self.entries):
+        for idx, it in enumerate(self.visible_entries):
             ry = list_y + (idx - self.scroll_offset) * self.row_height
             if ry + self.row_height < list_y or ry > list_y + list_h:
                 continue
 
-            # Row background
+            row_h = min(self.row_height, list_y + list_h - ry)
             if idx == self.selected_idx:
                 cr.set_source_rgba(self.c_accent[0], self.c_accent[1], self.c_accent[2], 0.35)
-                cr.rectangle(list_x + 2, ry, list_w - 22, self.row_height - 1)
+                cr.rectangle(list_x + 2, ry, list_w - 22, row_h - 1)
                 cr.fill()
 
-            # Status Indicators: [+] / [-] and Running Dot
-            cr.set_font_size(11.5)
-            cr.set_source_rgb(*self.c_dim)
-            status_txt = "[+]" if it["enabled"] else "[-]"
-            cr.move_to(list_x + 8, ry + 22)
-            cr.show_text(status_txt)
-
-            cr.arc(list_x + 36, ry + 18, 4.0, 0, 6.28)
-            if it["running"]:
-                cr.set_source_rgb(*self.c_green)
-                cr.fill()
-            else:
-                cr.set_source_rgb(*self.c_dim)
-                cr.stroke()
-
-            # Name and Details
-            cr.set_source_rgb(*self.c_text)
-            cr.move_to(list_x + 50, ry + 22)
-            src_str = "user" if it["is_user"] else "system"
-            skip_str = " | skipped by XDG rules" if it["skipped"] else ""
-            line_str = f"{it['base']} — {it['name']} ({src_str}{skip_str})"
-            cr.show_text(line_str[:70])
-
-            # Immediate Toggle Switch
-            sw_x = list_w - 180
-            sw_y = ry + 7
-            sw_w = 46
-            sw_h = 22
-            cr.set_source_rgb(*(self.c_green if it["enabled"] else (0.28, 0.28, 0.30)))
-            cr.rectangle(sw_x, sw_y, sw_w, sw_h)
+            row_enabled = (
+                it["profile_allowed"] if self.editing_profile else it["enabled"]
+            )
+            status_color = (
+                self.c_red if it["error"] else
+                self.c_green if it["running"] is True else self.c_dim
+            )
+            cr.set_source_rgb(*status_color)
+            cr.rectangle(list_x + 2, ry + 2, 3, max(1, row_h - 4))
             cr.fill()
-            cr.set_source_rgb(1, 1, 1)
-            cr.set_font_size(10.0)
-            sw_lbl = "ON" if it["enabled"] else "OFF"
-            cr.move_to(sw_x + (sw_w - cr.text_extents(sw_lbl).width) / 2, sw_y + 15)
-            cr.show_text(sw_lbl)
 
-            # Open/Edit Button
-            btn_edit_x = list_w - 120
-            btn_edit_y = ry + 6
-            btn_edit_w = 88
-            btn_edit_h = 24
-            cr.set_source_rgb(0.25, 0.25, 0.28)
-            cr.rectangle(btn_edit_x, btn_edit_y, btn_edit_w, btn_edit_h)
+            cr.set_source_rgb(*self.c_text)
+            cr.set_font_size(11.0)
+            cr.move_to(list_x + 12, ry + 18)
+            cr.show_text(f"{it['name']}  ({it['base']})"[:78])
+
+            source_tag = "User Override" if it["is_user"] else "System"
+            enabled_tag = (
+                "Allowed" if row_enabled else "Suppressed"
+            ) if self.editing_profile else (
+                "Enabled" if row_enabled else "Disabled"
+            )
+            tags = [
+                it["phase"],
+                source_tag,
+                enabled_tag,
+            ]
+            if it["delay"] > 0:
+                tags.append(f"Delay {format_delay(it['delay'])}s")
+            if it["network"]:
+                tags.append("Network")
+            if it["error"]:
+                tags.append("Error")
+            cr.set_source_rgb(*self.c_text)
+            cr.set_font_size(9.0)
+            tag_x = list_x + 12
+            for tag in tags:
+                tag_w = cr.text_extents(tag).width + 12
+                if tag_x + tag_w > list_x + list_w - 10:
+                    break
+                tag_color = self.c_red if tag == "Error" else (0.22, 0.22, 0.24)
+                cr.set_source_rgb(*tag_color)
+                cr.rectangle(tag_x, ry + 24, tag_w, 17)
+                cr.fill()
+                cr.set_source_rgb(*self.c_dim if tag != "Error" else self.c_text)
+                cr.move_to(tag_x + 6, ry + 36)
+                cr.show_text(tag)
+                tag_x += tag_w + 5
+
+            switch_x = list_x + list_w - 58
+            switch_y = ry + 13
+            edit_x = switch_x - 82
+            cr.set_source_rgb(*self.c_card)
+            cr.rectangle(edit_x, switch_y, 72, 22)
             cr.fill()
             cr.set_source_rgb(*self.c_border)
-            cr.rectangle(btn_edit_x, btn_edit_y, btn_edit_w, btn_edit_h)
+            cr.rectangle(edit_x, switch_y, 72, 22)
             cr.stroke()
             cr.set_source_rgb(*self.c_text)
-            cr.set_font_size(10.5)
-            cr.move_to(btn_edit_x + 10, btn_edit_y + 16)
-            cr.show_text("Open / Edit")
+            cr.set_font_size(9.0)
+            cr.move_to(edit_x + 20, switch_y + 15)
+            cr.show_text("Edit")
 
-            self.manage_row_rects.append((
-                idx, ry, sw_x, sw_y, sw_w, sw_h,
-                btn_edit_x, btn_edit_y, btn_edit_w, btn_edit_h, it
-            ))
+            cr.set_source_rgb(
+                *(self.c_green if row_enabled else (0.28, 0.28, 0.30))
+            )
+            cr.rectangle(switch_x, switch_y, 46, 22)
+            cr.fill()
+            cr.set_source_rgb(1, 1, 1)
+            cr.set_font_size(9.0)
+            switch_label = "ON" if row_enabled else "OFF"
+            cr.move_to(
+                switch_x + (46 - cr.text_extents(switch_label).width) / 2,
+                switch_y + 15,
+            )
+            cr.show_text(switch_label)
+
+            self.manage_row_rects.append(
+                (idx, ry, switch_x, switch_y, 46, 22, edit_x, it)
+            )
 
         cr.restore()
 
@@ -934,7 +2960,7 @@ class CairoAutostartManager:
         cr.rectangle(sb_x, sb_y, sb_w, sb_h)
         cr.fill()
 
-        total_items = max(1, len(self.entries))
+        total_items = max(1, len(self.visible_entries))
         thumb_h = max(24, int(sb_h * (visible_rows / total_items))) if total_items > visible_rows else sb_h
         max_scroll = max(0, total_items - visible_rows)
         thumb_y = sb_y + int((sb_h - thumb_h) * (self.scroll_offset / max_scroll)) if max_scroll > 0 else sb_y
@@ -946,11 +2972,13 @@ class CairoAutostartManager:
 
         # Bottom Button Bar (matching GTK Manage Entries Window)
         bar_y = self.height - 52
+        back_cb = self._prompt_manage_profiles if self.editing_profile else self._nav_main
+        back_label = "Profiles" if self.editing_profile else "Close"
         self.manage_buttons = [
-            (24, bar_y + 10, 140, 32, "Toggle Selected", self._action_toggle_selected),
-            (174, bar_y + 10, 160, 32, "Open / Edit Selected", self._action_edit_selected),
-            (344, bar_y + 10, 100, 32, "Refresh", lambda: self.refresh(self.selected_base())),
-            (self.width - 124, bar_y + 10, 100, 32, "Close", self._nav_main),
+            (x, bar_y + 10, 96, 32, "Refresh", lambda: self.refresh(self.selected_base())),
+            (x + 106, bar_y + 10, 128, 32, "Profile Actions" if self.editing_profile else "Add Entry",
+             self._prompt_manage_profiles if self.editing_profile else self._prompt_add_entry),
+            (self.width - 120, bar_y + 10, 100, 32, back_label, back_cb),
         ]
 
         self.manage_btn_rects = []
@@ -967,6 +2995,322 @@ class CairoAutostartManager:
             cr.move_to(bx + (bw - tw) / 2, by + 20)
             cr.show_text(text)
             self.manage_btn_rects.append((bx, by, bw, bh, cb))
+
+    def _filter_entries(self):
+        query = self.search_text.casefold().strip()
+        filtered = []
+        for entry in self.entries:
+            if query and not any(
+                query in str(entry.get(key, "")).casefold()
+                for key in ("base", "name", "exec", "phase")
+            ):
+                continue
+            if self.entry_filter == "User" and not entry["is_user"]:
+                continue
+            if self.entry_filter == "Running" and entry["running"] is not True:
+                continue
+            if self.entry_filter == "Skipped" and not entry["skipped"]:
+                continue
+            if self.entry_filter == "Errors" and not entry["error"]:
+                continue
+            filtered.append(entry)
+
+        if self.entry_sort == "Phase":
+            filtered.sort(key=lambda entry: (entry["phase"].casefold(), entry["name"].casefold()))
+        elif self.entry_sort == "Status":
+            filtered.sort(
+                key=lambda entry: (
+                    not bool(entry["error"]),
+                    entry["running"] is not True,
+                    entry["name"].casefold(),
+                )
+            )
+        else:
+            filtered.sort(key=lambda entry: entry["name"].casefold())
+        self.visible_entries = filtered
+        visible_rows = max(1, (self.height - 280) // self.row_height)
+        max_scroll = max(0, len(filtered) - visible_rows)
+        self.scroll_offset = max(
+            0,
+            min(self.scroll_offset, max_scroll),
+        )
+
+    def _draw_profiles_page(self, cr):
+        x = self.content_left + 20
+        width = self.width - x - 20
+        cr.set_source_rgb(*self.c_text)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(15.0)
+        cr.move_to(x, 110)
+        cr.show_text("Startup Profiles")
+        cr.set_source_rgb(*self.c_dim)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(10.5)
+        cr.move_to(x, 128)
+        cr.show_text("Configure entry suppressions and select the profile for your next login.")
+
+        try:
+            active = get_active_profile()
+            profiles = list_profiles()
+            error = ""
+        except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+            active, profiles, error = "", [], str(exc)
+        self.profile_page_rects = []
+        self.profile_action_rects = []
+        self.profile_pagination_rects = []
+        if error:
+            self._draw_info_card(cr, x, 150, width, 54, "Profile configuration error", error)
+            return
+
+        page_size = 6
+        page_count = max(1, (len(profiles) + page_size - 1) // page_size)
+        self.profile_page_offset = min(
+            getattr(self, "profile_page_offset", 0),
+            max(0, page_count - 1),
+        )
+        y = 146
+        for name in profiles[
+            self.profile_page_offset * page_size:
+            (self.profile_page_offset + 1) * page_size
+        ]:
+            is_active = name == active
+            cr.set_source_rgb(*self.c_card)
+            cr.rectangle(x, y, width, 48)
+            cr.fill()
+            cr.set_source_rgb(*self.c_border)
+            cr.rectangle(x, y, width, 48)
+            cr.stroke()
+            cr.set_source_rgb(*(self.c_green if is_active else self.c_text))
+            cr.set_font_size(11.0)
+            cr.move_to(x + 12, y + 20)
+            cr.show_text(name[:35] + ("  (active, next login)" if is_active else ""))
+            cr.set_source_rgb(*self.c_dim)
+            cr.set_font_size(9.0)
+            cr.move_to(x + 12, y + 37)
+            try:
+                count = len(load_profile_disabled_entries(name))
+                cr.show_text(f"{count} entry suppressions")
+            except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+                cr.set_source_rgb(*self.c_red)
+                cr.show_text(f"Could not read rules: {exc}"[:72])
+
+            action_w = 76
+            action_x = x + width - action_w - 8
+            action_y = y + 10
+            cr.set_source_rgb(*self.c_accent if is_active else self.c_border)
+            cr.rectangle(action_x, action_y, action_w, 28)
+            cr.fill()
+            cr.set_source_rgb(1, 1, 1)
+            cr.set_font_size(9.0)
+            label = "Active" if is_active else "Use Next"
+            cr.move_to(action_x + 9, action_y + 18)
+            cr.show_text(label)
+            self.profile_page_rects.append(
+                (action_x, action_y, action_w, 28, self._set_active_profile_from_ui, name)
+            )
+
+            edit_x = action_x - 82
+            cr.set_source_rgb(*self.c_border)
+            cr.rectangle(edit_x, action_y, 74, 28)
+            cr.fill()
+            cr.set_source_rgb(*self.c_text)
+            cr.move_to(edit_x + 15, action_y + 18)
+            cr.show_text("Edit")
+            self.profile_page_rects.append(
+                (edit_x, action_y, 74, 28, self._edit_profile_from_ui, name)
+            )
+            y += 56
+
+        self.profile_action_rects = []
+        actions = [
+            ("Create Custom", self._handle_profile_action, "Create Custom Profile"),
+            ("Smart Template", self._handle_profile_action, "Smart Configure New Profile"),
+            ("Delete Profile", self._handle_profile_action, "Delete Profile"),
+        ]
+        y = self.height - 54
+        bx = x
+        for label, callback, value in actions:
+            bw = 120 if label != "Smart Template" else 126
+            cr.set_source_rgb(*self.c_card)
+            cr.rectangle(bx, y, bw, 32)
+            cr.fill()
+            cr.set_source_rgb(*self.c_border)
+            cr.rectangle(bx, y, bw, 32)
+            cr.stroke()
+            cr.set_source_rgb(*self.c_text)
+            cr.set_font_size(9.5)
+            cr.move_to(bx + 9, y + 20)
+            cr.show_text(label)
+            self.profile_action_rects.append((bx, y, bw, 32, callback, value))
+            bx += bw + 8
+        self.profile_pagination_rects = []
+        if page_count > 1:
+            y = self.height - 94
+            for label, page_index, bx in (
+                ("Previous", self.profile_page_offset - 1, x),
+                ("Next", self.profile_page_offset + 1, x + 96),
+            ):
+                if 0 <= page_index < page_count:
+                    cr.set_source_rgb(*self.c_card)
+                    cr.rectangle(bx, y, 84, 26)
+                    cr.fill()
+                    cr.set_source_rgb(*self.c_border)
+                    cr.rectangle(bx, y, 84, 26)
+                    cr.stroke()
+                    cr.set_source_rgb(*self.c_text)
+                    cr.set_font_size(9.0)
+                    cr.move_to(bx + 12, y + 17)
+                    cr.show_text(label)
+                    self.profile_pagination_rects.append(
+                        (bx, y, 84, 26, page_index)
+                    )
+
+    def _draw_info_card(self, cr, x, y, width, height, title, detail):
+        cr.set_source_rgb(*self.c_card)
+        cr.rectangle(x, y, width, height)
+        cr.fill()
+        cr.set_source_rgb(*self.c_border)
+        cr.rectangle(x, y, width, height)
+        cr.stroke()
+        cr.set_source_rgb(*self.c_text)
+        cr.set_font_size(11.0)
+        cr.move_to(x + 10, y + 20)
+        cr.show_text(title[:80])
+        cr.set_source_rgb(*self.c_dim)
+        cr.set_font_size(9.5)
+        cr.move_to(x + 10, y + 40)
+        cr.show_text(detail[:90])
+
+    def _draw_logs_page(self, cr):
+        x = self.content_left + 20
+        width = self.width - x - 20
+        cr.set_source_rgb(*self.c_text)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(15.0)
+        cr.move_to(x, 110)
+        cr.show_text("Logs & Diagnostics")
+
+        sx, sy, sw, sh = x, 124, width - 190, 27
+        cr.set_source_rgb(0.12, 0.12, 0.13)
+        cr.rectangle(sx, sy, sw, sh)
+        cr.fill()
+        cr.set_source_rgb(*self.c_accent if self.log_search_focused else self.c_border)
+        cr.rectangle(sx, sy, sw, sh)
+        cr.stroke()
+        cr.set_source_rgb(*self.c_dim)
+        cr.set_font_size(10.0)
+        cr.move_to(sx + 8, sy + 18)
+        cr.show_text(
+            (self.log_search_text or "Filter log text...") +
+            ("|" if self.log_search_focused else "")
+        )
+        self.log_search_rect = (sx, sy, sw, sh)
+
+        self.log_action_rects = []
+        for label, callback, bx in (
+            ("Refresh", self._refresh_logs, x + width - 180),
+            ("Copy", self._copy_log_text, x + width - 88),
+        ):
+            cr.set_source_rgb(*self.c_card)
+            cr.rectangle(bx, sy, 78, sh)
+            cr.fill()
+            cr.set_source_rgb(*self.c_border)
+            cr.rectangle(bx, sy, 78, sh)
+            cr.stroke()
+            cr.set_source_rgb(*self.c_text)
+            cr.set_font_size(9.5)
+            cr.move_to(bx + 12, sy + 18)
+            cr.show_text(label)
+            self.log_action_rects.append((bx, sy, 78, sh, callback))
+
+        lines = [
+            line for line in self.log_text.splitlines()
+            if self.log_search_text.casefold() in line.casefold()
+        ] if self.log_search_text else self.log_text.splitlines()
+        box_y = 162
+        box_h = self.height - box_y - 26
+        cr.set_source_rgb(*self.c_card)
+        cr.rectangle(x, box_y, width, box_h)
+        cr.fill()
+        cr.save()
+        cr.rectangle(x + 8, box_y + 8, width - 16, box_h - 16)
+        cr.clip()
+        cr.select_font_face("Monospace", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(9.5)
+        visible = max(1, int((box_h - 16) / 15))
+        max_scroll = max(0, len(lines) - visible)
+        self.log_scroll = min(self.log_scroll, max_scroll)
+        for index, line in enumerate(lines):
+            if index < self.log_scroll or index >= self.log_scroll + visible:
+                continue
+            if any(marker in line.upper() for marker in ("[CRASH]", "[ERROR]", "LAUNCH FAILED")):
+                color = self.c_red
+            elif "[WARNING]" in line.upper() or "[SKIP]" in line.upper():
+                color = (0.95, 0.68, 0.24)
+            else:
+                color = self.c_text
+            cr.set_source_rgb(*color)
+            cr.move_to(x + 10, box_y + 22 + (index - self.log_scroll) * 15)
+            cr.show_text(line[:100])
+        cr.restore()
+
+    def _draw_settings_page(self, cr):
+        x = self.content_left + 20
+        width = self.width - x - 20
+        cr.set_source_rgb(*self.c_text)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(15.0)
+        cr.move_to(x, 110)
+        cr.show_text("Startup Settings")
+        cr.set_source_rgb(*self.c_dim)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(10.5)
+        cr.move_to(x, 129)
+        cr.show_text("Settings affect this manager or the next session; no init scripts are changed.")
+
+        settings = [
+            (
+                "Startup order",
+                "Parallel" if USE_PARALLEL else "Sequential",
+                self._toggle_mode,
+            ),
+            (
+                "Process checks",
+                "Enabled" if CHECK_PROCESS_STATUS else "Disabled",
+                self._toggle_process_checks,
+            ),
+            (
+                "Background monitor",
+                "Running" if get_process_monitor_pid() else "Stopped",
+                self._toggle_monitor_mode,
+            ),
+        ]
+        self.settings_rects = []
+        y = 154
+        for title, value, callback in settings:
+            self._draw_info_card(cr, x, y, width, 50, title, value)
+            bx, by, bw, bh = x + width - 92, y + 11, 80, 28
+            cr.set_source_rgb(*self.c_accent)
+            cr.rectangle(bx, by, bw, bh)
+            cr.fill()
+            cr.set_source_rgb(1, 1, 1)
+            cr.set_font_size(9.5)
+            cr.move_to(bx + 15, by + 18)
+            cr.show_text("Toggle")
+            self.settings_rects.append((bx, by, bw, bh, callback))
+            y += 60
+
+        self._draw_info_card(
+            cr, x, y + 4, width, 68,
+            "Advanced rules",
+            f"Dependencies and network conditions: {DEPENDENCIES_FILE}",
+        )
+        self._draw_info_card(
+            cr, x, y + 82, width, 68,
+            "Session phases",
+            "Initialization  ->  WindowManager  ->  Panel  ->  Desktop  ->  Application",
+        )
+
 
     # ------------------------------------------------------------------
     # Modal Rendering
@@ -1088,6 +3432,19 @@ class CairoAutostartManager:
         cr.move_to(sw_x + 56, my + 104)
         cr.show_text("This switch applies immediately.")
 
+        monitor_y = my + 118
+        monitor = self.modal_fields.get("monitor", False)
+        cr.set_source_rgb(*self.c_text)
+        cr.move_to(mx + 20, monitor_y + 16)
+        cr.show_text("Restart if stopped:")
+        cr.set_source_rgb(*(self.c_green if monitor else (0.28, 0.28, 0.30)))
+        cr.rectangle(sw_x, monitor_y, 46, 22)
+        cr.fill()
+        cr.set_source_rgb(1, 1, 1)
+        monitor_label = "ON" if monitor else "OFF"
+        cr.move_to(sw_x + (46 - cr.text_extents(monitor_label).width) / 2, monitor_y + 15)
+        cr.show_text(monitor_label)
+
         # Editable Text Field Grid
         field_keys = [
             ("name", "Name:"),
@@ -1099,8 +3456,11 @@ class CairoAutostartManager:
             ("phase", "Autostart Phase:"),
         ]
 
-        gy = my + 128
-        self.edit_field_rects = [("enabled_switch", sw_x, sw_y, 46, 22)]
+        gy = my + 154
+        self.edit_field_rects = [
+            ("enabled_switch", sw_x, sw_y, 46, 22),
+            ("monitor_switch", sw_x, monitor_y, 46, 22),
+        ]
 
         for key, lbl in field_keys:
             cr.set_source_rgb(*self.c_text)
@@ -1307,6 +3667,10 @@ class CairoAutostartManager:
                                 logger.error("Failed to toggle immediate switch: %s", e)
                             self.redraw()
                             return
+                        if key == "monitor_switch":
+                            self.modal_fields["monitor"] = not self.modal_fields.get("monitor", False)
+                            self.redraw()
+                            return
                         elif key.startswith("phase:"):
                             self.modal_fields["phase"] = key.split(":", 1)[1]
                             self.redraw()
@@ -1324,7 +3688,22 @@ class CairoAutostartManager:
                         return
             return
 
-        # 2. Main Page Navigation
+        if button == 1 and self.profile_pill_rect:
+            px, py, pw, ph = self.profile_pill_rect
+            if px <= x <= px + pw and py <= y <= py + ph:
+                self._prompt_choose_profile(
+                    "Choose Active Profile",
+                    "Changes take effect on the next login:",
+                    self._set_active_profile_from_ui,
+                )
+                return
+
+        for nx, ny, nw, nh, page in self.nav_rects:
+            if button == 1 and nx <= x <= nx + nw and ny <= y <= ny + nh:
+                self._navigate(page)
+                return
+
+        # 2. Dashboard Actions
         if self.page == "MAIN":
             for bx, by, bw, bh, cb in getattr(self, "main_btn_rects", []):
                 if bx <= x <= bx + bw and by <= y <= by + bh:
@@ -1332,8 +3711,85 @@ class CairoAutostartManager:
                     return
             return
 
+        if self.page == "MANAGE" and button == 1:
+            sx, sy, sw, sh = getattr(self, "search_rect", (0, 0, 0, 0))
+            if sx <= x <= sx + sw and sy <= y <= sy + sh:
+                self.search_focused = True
+                self.log_search_focused = False
+                self.redraw()
+                return
+            self.search_focused = False
+            for fx, fy, fw, fh, filter_name in getattr(self, "filter_rects", []):
+                if fx <= x <= fx + fw and fy <= y <= fy + fh:
+                    self.entry_filter = filter_name
+                    self.selected_idx = -1
+                    self.scroll_offset = 0
+                    self._filter_entries()
+                    self.redraw()
+                    return
+            sx, sy, sw, sh = getattr(self, "sort_rect", (0, 0, 0, 0))
+            if sx <= x <= sx + sw and sy <= y <= sy + sh:
+                sort_modes = ("Name", "Phase", "Status")
+                self.entry_sort = sort_modes[
+                    (sort_modes.index(self.entry_sort) + 1) % len(sort_modes)
+                ]
+                self._filter_entries()
+                self.redraw()
+                return
+
+        if self.page == "PROFILES" and button == 1:
+            for bx, by, bw, bh, page_index in getattr(
+                self, "profile_pagination_rects", []
+            ):
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    self.profile_page_offset = page_index
+                    self.redraw()
+                    return
+            for rect in getattr(self, "profile_page_rects", []):
+                bx, by, bw, bh, callback, value = rect
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    callback(value)
+                    return
+            for rect in getattr(self, "profile_action_rects", []):
+                bx, by, bw, bh, callback, value = rect
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    callback(value)
+                    return
+
+        if self.page == "LOGS" and button == 1:
+            sx, sy, sw, sh = getattr(self, "log_search_rect", (0, 0, 0, 0))
+            if sx <= x <= sx + sw and sy <= y <= sy + sh:
+                self.log_search_focused = True
+                self.search_focused = False
+                self.redraw()
+                return
+            self.log_search_focused = False
+            for bx, by, bw, bh, callback in getattr(self, "log_action_rects", []):
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    callback()
+                    return
+
+        if self.page == "SETTINGS" and button == 1:
+            for bx, by, bw, bh, callback in getattr(self, "settings_rects", []):
+                if bx <= x <= bx + bw and by <= y <= by + bh:
+                    callback()
+                    self.redraw()
+                    return
+
         # 3. Manage Page Actions
         if self.page == "MANAGE":
+            if button == 3:
+                for idx, ry, sw_x, sw_y, sw_w, sw_h, edit_x, item in getattr(
+                    self, "manage_row_rects", []
+                ):
+                    if self.content_left <= x <= self.width - 16 and ry <= y <= ry + self.row_height:
+                        self.selected_idx = idx
+                        self._show_entry_context(item["base"])
+                        return
+                return
+            if button != 1:
+                return
+
             # Manage Bottom buttons
             for bx, by, bw, bh, cb in getattr(self, "manage_btn_rects", []):
                 if bx <= x <= bx + bw and by <= y <= by + bh:
@@ -1353,17 +3809,13 @@ class CairoAutostartManager:
                     self.redraw()
                 return
 
-            # Manage Entry Rows
-            for idx, ry, sw_x, sw_y, sw_w, sw_h, be_x, be_y, be_w, be_h, it in getattr(self, "manage_row_rects", []):
-                # Row selection
-                if 24 <= x <= self.width - 48 and ry <= y <= ry + self.row_height:
+            for idx, ry, sw_x, sw_y, sw_w, sw_h, edit_x, it in getattr(self, "manage_row_rects", []):
+                if self.content_left <= x <= self.width - 16 and ry <= y <= ry + self.row_height:
                     self.selected_idx = idx
-                    # Direct Switch Click
                     if sw_x <= x <= sw_x + sw_w and sw_y <= y <= sw_y + sw_h:
                         self._toggle_entry(it["base"])
                         return
-                    # Open / Edit Click
-                    if be_x <= x <= be_x + be_w and be_y <= y <= be_y + be_h:
+                    if edit_x <= x <= edit_x + 72 and sw_y <= y <= sw_y + sw_h:
                         self._open_edit_entry(it["base"])
                         return
                     self.redraw()
@@ -1387,11 +3839,67 @@ class CairoAutostartManager:
             self.modal_scroll = max(0, self.modal_scroll + dy * 2)
             self.redraw()
             return
+        if self.page == "LOGS":
+            self.log_scroll = max(0, self.log_scroll + dy * 3)
+            self.redraw()
+            return
+        if self.page == "PROFILES":
+            try:
+                page_count = max(1, (len(list_profiles()) + 5) // 6)
+            except OSError as exc:
+                self._show_info("Profile Error", str(exc))
+                return
+            self.profile_page_offset = max(
+                0,
+                min(
+                    page_count - 1,
+                    getattr(self, "profile_page_offset", 0) + (1 if dy > 0 else -1),
+                ),
+            )
+            self.redraw()
+            return
         if self.page == "MANAGE":
-            self.scroll_offset = max(0, min(len(self.entries) - 3, self.scroll_offset + dy))
+            visible_rows = max(1, (self.height - 280) // self.row_height)
+            self.scroll_offset = max(
+                0,
+                min(
+                    max(0, len(self.visible_entries) - visible_rows),
+                    self.scroll_offset + dy,
+                ),
+            )
             self.redraw()
 
     def handle_key(self, keysym, string_val=""):
+        if self.search_focused:
+            if keysym in (0xff08, 0xffff):
+                self.search_text = self.search_text[:-1]
+            elif keysym in (0xff0d, 0xff8d):
+                self.search_focused = False
+            elif keysym == 0xff1b:
+                self.search_focused = False
+            elif string_val and string_val.isprintable():
+                self.search_text += string_val
+            elif 32 <= keysym <= 126:
+                self.search_text += chr(keysym)
+            self.selected_idx = -1
+            self.scroll_offset = 0
+            self._filter_entries()
+            self.redraw()
+            return
+
+        if self.log_search_focused:
+            if keysym in (0xff08, 0xffff):
+                self.log_search_text = self.log_search_text[:-1]
+            elif keysym in (0xff0d, 0xff8d, 0xff1b):
+                self.log_search_focused = False
+            elif string_val and string_val.isprintable():
+                self.log_search_text += string_val
+            elif 32 <= keysym <= 126:
+                self.log_search_text += chr(keysym)
+            self.log_scroll = 0
+            self.redraw()
+            return
+
         # Modal Typing Handling
         if self.modal_type == "INPUT":
             val = self.modal_fields.get("input_val", "")
@@ -1433,15 +3941,17 @@ class CairoAutostartManager:
         if keysym == 0xff1b:  # Escape
             if self.modal_type:
                 self._close_modal()
-            elif self.page == "MANAGE":
-                self._nav_main()
+            elif self.page != "MAIN":
+                self._navigate("MAIN")
             return
 
         if self.page == "MANAGE":
             if keysym in (0xff54, 0x6a):  # Down
-                if self.selected_idx < len(self.entries) - 1:
+                if self.selected_idx < len(self.visible_entries) - 1:
                     self.selected_idx += 1
-                    if self.selected_idx - self.scroll_offset > (self.height - 180) // self.row_height:
+                    if self.selected_idx - self.scroll_offset >= max(
+                        1, (self.height - 280) // self.row_height
+                    ):
                         self.scroll_offset += 1
                     self.redraw()
             elif keysym in (0xff52, 0x6b):  # Up
@@ -1454,28 +3964,197 @@ class CairoAutostartManager:
                 self._action_toggle_selected()
             elif keysym in (0xff0d, 0xff8d):  # Enter
                 self._action_edit_selected()
+        elif self.page == "LOGS" and keysym in (0xff52, 0xff54):
+            self.handle_scroll(-1 if keysym == 0xff52 else 1)
 
     # ------------------------------------------------------------------
     # Action Handlers Matching GTK Specification
     # ------------------------------------------------------------------
     def selected_base(self):
-        if 0 <= self.selected_idx < len(self.entries):
-            return self.entries[self.selected_idx]["base"]
+        if 0 <= self.selected_idx < len(self.visible_entries):
+            return self.visible_entries[self.selected_idx]["base"]
         return None
 
+    def _navigate(self, page):
+        self.page = page
+        self.search_focused = False
+        self.log_search_focused = False
+        if page == "MANAGE":
+            self.editing_profile = None
+            self.refresh(redraw=False)
+        elif page == "PROFILES":
+            self.editing_profile = None
+        elif page == "LOGS":
+            self._refresh_logs(redraw=False)
+        elif page in ("MAIN", "SETTINGS"):
+            self.editing_profile = None
+        self.redraw()
+
     def _nav_manage(self):
+        self.editing_profile = None
         self.page = "MANAGE"
         self.redraw()
         self.refresh()
 
+    def _nav_profiles(self):
+        self._navigate("PROFILES")
+
+    def _nav_logs(self):
+        self._navigate("LOGS")
+
+    def _nav_settings(self):
+        self._navigate("SETTINGS")
+
     def _nav_main(self):
+        self.editing_profile = None
         self.page = "MAIN"
         self.redraw()
+
+    def _toggle_process_checks(self):
+        global CHECK_PROCESS_STATUS
+        CHECK_PROCESS_STATUS = not CHECK_PROCESS_STATUS
+        self.refresh(redraw=False)
+        self.redraw()
+
+    def _show_entry_context(self, base):
+        entry = next((item for item in self.entries if item["base"] == base), None)
+        if entry is None:
+            return
+        self.context_entry = base
+        self.modal_type = "SELECT"
+        self.modal_title = entry["name"][:40]
+        self.modal_text = "Choose an action for this autostart entry:"
+        self.modal_items = [
+            "Edit Entry",
+            "Run Now",
+            "View Entry Diagnostics",
+            "Toggle Enabled",
+            "Delete User Entry",
+            "Cancel",
+        ]
+        self.modal_selected = 0
+        self.modal_cb = self._run_entry_context_action
+        self.redraw()
+
+    def _run_entry_context_action(self, action):
+        base = self.context_entry
+        self.context_entry = None
+        entry = next((item for item in self.entries if item["base"] == base), None)
+        if not entry:
+            self.refresh()
+            return
+        if action == "Edit Entry":
+            self._open_edit_entry(base)
+        elif action == "Run Now":
+            self._confirm_run_entry(base)
+        elif action == "View Entry Diagnostics":
+            events = [
+                event for event in current_session_events()
+                if event.get("entry") == base
+            ]
+            if events:
+                text = "\n".join(
+                    json.dumps(event, sort_keys=True, ensure_ascii=True)
+                    for event in events[-30:]
+                )
+            else:
+                text = f"No current-session diagnostic events for {base}."
+            self._show_info(f"Diagnostics: {base}", text)
+        elif action == "Toggle Enabled":
+            self._toggle_entry(base)
+        elif action == "Delete User Entry":
+            if not entry["is_user"]:
+                self._show_info(
+                    "Cannot Delete System Entry",
+                    "System entries are read-only here. Create a user override or disable it instead.",
+                )
+            else:
+                self._confirm_delete_entry(base)
+        elif action == "Cancel":
+            self.redraw()
+
+    def _confirm_run_entry(self, base):
+        self.modal_type = "SELECT"
+        self.modal_title = "Run Autostart Entry"
+        self.modal_text = f"Launch {base} now? This runs its configured command."
+        self.modal_items = ["Cancel", "Run Now"]
+        self.modal_selected = 0
+        self.modal_cb = lambda choice: self._run_entry_now(base) if choice == "Run Now" else self.redraw()
+        self.redraw()
+
+    def _run_entry_now(self, base):
+        entry = next((item for item in self.entries if item["base"] == base), None)
+        if not entry:
+            self._show_info("Entry Missing", f"Entry not found: {base}")
+            return
+        error = tracked_detached_exec(entry["exec"], base, entry["phase"])
+        if error:
+            self._show_info("Launch Failed", error)
+        else:
+            self._show_info("Entry Launched", f"Started {base}.")
+        self.refresh(redraw=False)
+
+    def _confirm_delete_entry(self, base):
+        self.modal_type = "SELECT"
+        self.modal_title = "Delete User Entry"
+        self.modal_text = f"Delete {base}? This removes its user .desktop file."
+        self.modal_items = ["Cancel", "Delete Entry"]
+        self.modal_selected = 0
+        self.modal_cb = lambda choice: (
+            self._delete_user_entry(base) if choice == "Delete Entry" else self.redraw()
+        )
+        self.redraw()
+
+    def _delete_user_entry(self, base):
+        path = os.path.join(USER_DIR, os.path.basename(base))
+        if not is_inside_dir(path, USER_DIR) or not os.path.isfile(path):
+            self._show_info("Delete Failed", "The user autostart file no longer exists.")
+            return
+        try:
+            os.remove(path)
+        except OSError as exc:
+            self._show_info("Delete Failed", str(exc))
+            return
+        self.refresh(redraw=False)
+        self._show_info("Entry Deleted", f"Deleted {base}.")
+
+    def _refresh_logs(self, redraw=True):
+        try:
+            self.log_text = (
+                diagnose_session()
+                + "\n\n--- Recent Session Log ---\n"
+                + read_session_log_tail()
+            )
+        except (OSError, RuntimeError) as exc:
+            self.log_text = f"Could not read diagnostics:\n\n{exc}"
+        if redraw:
+            self.redraw()
+
+    def _copy_log_text(self):
+        try:
+            copy_text_to_clipboard(self.log_text)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            self._show_info("Clipboard Unavailable", str(exc))
+            return
+        self._show_info("Copied", "Diagnostics were copied to the clipboard.")
 
     def _toggle_mode(self):
         global USE_PARALLEL
         USE_PARALLEL = not USE_PARALLEL
         self.redraw()
+
+    def _toggle_monitor_mode(self):
+        try:
+            if get_process_monitor_pid():
+                stop_process_monitor()
+                message = "Monitored entries will no longer be restarted."
+            else:
+                pid = start_process_monitor()
+                message = f"Monitor mode is running (PID {pid})."
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            self._show_info("Monitor Error", str(e))
+            return
+        self._show_info("Monitor Mode", message)
 
     def _action_toggle_selected(self):
         base = self.selected_base()
@@ -1485,6 +4164,21 @@ class CairoAutostartManager:
         self._toggle_entry(base)
 
     def _toggle_entry(self, base):
+        if self.editing_profile:
+            current = next(
+                (item["profile_allowed"] for item in self.entries if item["base"] == base),
+                None,
+            )
+            if current is None:
+                return
+            try:
+                set_profile_entry_allowed(self.editing_profile, base, not current)
+            except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+                self._show_info("Profile Update Failed", str(exc))
+                return
+            self.refresh(select_base=base)
+            return
+
         for it in self.entries:
             if it["base"] == base:
                 try:
@@ -1493,6 +4187,193 @@ class CairoAutostartManager:
                     logger.error("Failed to toggle entry: %s", e)
                 self.refresh(select_base=base)
                 break
+
+    def _prompt_manage_profiles(self):
+        try:
+            active_profile = get_active_profile()
+        except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+            active_profile = f"invalid ({exc})"
+        self.modal_type = "SELECT"
+        self.modal_title = "Startup Profiles"
+        self.modal_text = f"Active profile: {active_profile}. Changes apply next login."
+        self.modal_items = [
+            "Set Active Profile",
+            "Create Custom Profile",
+            "Edit Profile Entries",
+            "Smart Configure New Profile",
+            "Delete Profile",
+            "Back to Dashboard",
+        ]
+        self.modal_selected = 0
+        self.modal_cb = self._handle_profile_action
+        self.redraw()
+
+    def _handle_profile_action(self, action):
+        if action == "Set Active Profile":
+            self._prompt_choose_profile(
+                "Choose Active Profile",
+                "Choose which profile to use at the next login:",
+                self._set_active_profile_from_ui,
+            )
+        elif action == "Create Custom Profile":
+            self._prompt_input(
+                "Create Startup Profile",
+                "Name (letters, numbers, spaces, . _ -):",
+                self._create_profile_from_ui,
+            )
+        elif action == "Edit Profile Entries":
+            self._prompt_choose_profile(
+                "Edit Profile Entries",
+                "Choose a profile to configure:",
+                self._edit_profile_from_ui,
+            )
+        elif action == "Smart Configure New Profile":
+            self._prompt_select_template()
+        elif action == "Delete Profile":
+            try:
+                profiles = [
+                    name for name in list_profiles() if name.casefold() != "default"
+                ]
+            except OSError as exc:
+                self._show_info("Profile Error", str(exc))
+                return
+            if not profiles:
+                self._show_info("Delete Profile", "No custom profiles exist.")
+                return
+            self._prompt_choose_profile(
+                "Delete Startup Profile",
+                "Choose a custom profile to delete:",
+                self._confirm_delete_profile,
+                profiles=profiles,
+            )
+        elif action == "Back to Dashboard":
+            self._nav_main()
+
+    def _prompt_choose_profile(self, title, prompt, callback, profiles=None, offset=0):
+        if profiles is None:
+            try:
+                profiles = list_profiles()
+            except OSError as exc:
+                self._show_info("Profile Error", str(exc))
+                return
+        if not profiles:
+            self._show_info(title, "No profiles are available.")
+            return
+
+        has_previous = offset > 0
+        visible_profiles = profiles[offset:offset + 4]
+        has_next = offset + len(visible_profiles) < len(profiles)
+        items = list(visible_profiles)
+        if has_next:
+            items.append("More profiles...")
+        if has_previous:
+            items.insert(0, "Previous profiles...")
+
+        def on_selected(item):
+            if item == "More profiles...":
+                self._prompt_choose_profile(
+                    title, prompt, callback, profiles, offset + 4
+                )
+            elif item == "Previous profiles...":
+                self._prompt_choose_profile(
+                    title, prompt, callback, profiles, max(0, offset - 4)
+                )
+            else:
+                callback(item)
+
+        self.modal_type = "SELECT"
+        self.modal_title = title
+        self.modal_text = prompt
+        self.modal_items = items
+        self.modal_selected = 0
+        self.modal_cb = on_selected
+        self.redraw()
+
+    def _set_active_profile_from_ui(self, profile_name):
+        try:
+            save_active_profile(profile_name)
+        except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+            self._show_info("Profile Selection Failed", str(exc))
+            return
+        self.active_profile_error = ""
+        self._show_info(
+            "Active Profile Changed",
+            f"'{profile_name}' will be used at the next login. "
+            "The current session is unchanged.",
+        )
+
+    def _create_profile_from_ui(self, profile_name):
+        try:
+            profile_name = create_profile(profile_name)
+        except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+            self._show_info("Profile Creation Failed", str(exc))
+            return
+        self._show_info(
+            "Profile Created",
+            f"Created '{profile_name}'. Select it as active to use it at the next login.",
+        )
+
+    def _edit_profile_from_ui(self, profile_name):
+        self.editing_profile = profile_name
+        self.page = "MANAGE"
+        self.selected_idx = -1
+        self.scroll_offset = 0
+        self.refresh()
+
+    def _prompt_select_template(self):
+        self.modal_type = "SELECT"
+        self.modal_title = "Smart Profile Template"
+        self.modal_text = (
+            "Choose a keyword template. Review its blocked entries before activation."
+        )
+        self.modal_items = sorted(PROFILE_TEMPLATES)
+        self.modal_selected = 0
+        self.modal_cb = self._prompt_smart_profile_name
+        self.redraw()
+
+    def _prompt_smart_profile_name(self, template):
+        self._prompt_input(
+            f"Create {template.title()} Profile",
+            "New profile name:",
+            lambda name: self._generate_profile_from_ui(name, template),
+        )
+
+    def _generate_profile_from_ui(self, profile_name, template):
+        try:
+            disabled = generate_smart_profile(profile_name, template)
+        except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+            self._show_info("Smart Profile Failed", str(exc))
+            return
+        self._show_info(
+            "Smart Profile Created",
+            f"Created '{profile_name}' from the '{template}' template. "
+            f"{len(disabled)} entries are blocked by keyword matches. "
+            "Review the profile entries; it is not active until selected.",
+        )
+
+    def _confirm_delete_profile(self, profile_name):
+        self.modal_type = "SELECT"
+        self.modal_title = "Confirm Profile Deletion"
+        self.modal_text = f"Delete '{profile_name}'? This cannot be undone."
+        self.modal_items = ["Cancel", "Delete Profile"]
+        self.modal_selected = 0
+        self.modal_cb = lambda choice: (
+            self._delete_profile_from_ui(profile_name)
+            if choice == "Delete Profile"
+            else self._prompt_manage_profiles()
+        )
+        self.redraw()
+
+    def _delete_profile_from_ui(self, profile_name):
+        try:
+            delete_profile(profile_name)
+        except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+            self._show_info("Profile Deletion Failed", str(exc))
+            return
+        was_editing = self.editing_profile == profile_name
+        if was_editing:
+            self._nav_main()
+        self._show_info("Profile Deleted", f"Deleted '{profile_name}'.")
 
     def _action_edit_selected(self):
         base = self.selected_base()
@@ -1519,6 +4400,7 @@ class CairoAutostartManager:
             "base": base,
             "filename": filename,
             "enabled": df.enabled(),
+            "monitor": df.get("X-MDEON-Autostart-Monitor", "").lower() == "true",
             "name": df.get("Name", ""),
             "exec": strip_quotes(df.get("Exec", "")),
             "tryexec": df.get("TryExec", ""),
@@ -1549,6 +4431,10 @@ class CairoAutostartManager:
             return
 
         df.set_enabled(self.modal_fields["enabled"])
+        if self.modal_fields.get("monitor", False):
+            df.set("X-MDEON-Autostart-Monitor", "true")
+        else:
+            df.delete("X-MDEON-Autostart-Monitor")
         df.set("Name", name_val)
         df.set("Exec", exec_val)
 
@@ -1647,6 +4533,22 @@ class CairoAutostartManager:
             output = "No programs would be started."
         self._show_info("Dry Run View (Phase breakdown)", output)
 
+    def _action_view_diagnostics(self):
+        try:
+            text = diagnose_session()
+            text += "\n\n--- Recent Session Log ---\n" + read_session_log_tail()
+        except (OSError, RuntimeError) as exc:
+            text = f"Could not read diagnostics:\n\n{exc}"
+        self._show_info("Session Logs & Diagnostics", text)
+
+    def _action_export_diagnostics(self):
+        try:
+            archive_path = export_diagnostics()
+        except (OSError, RuntimeError, tarfile.TarError) as exc:
+            self._show_info("Diagnostic Export Failed", str(exc))
+            return
+        self._show_info("Diagnostics Exported", f"Created archive:\n{archive_path}")
+
     def _action_show_manual(self):
         help_text = """MDEON AUTOSTART MANAGER - HELP
 ==============================
@@ -1654,8 +4556,18 @@ class CairoAutostartManager:
 COMMAND LINE OPTIONS:
   --session            Start enabled apps sequentially
   --session-parallel   Start enabled apps in parallel
+  --monitor            Run a background monitor for opted-in entries
   --dry-run            Show what would start without launching anything
   --list               List entries
+  --profiles           List startup profiles and the active profile
+  --create-profile NAME Create an empty custom profile
+  --set-profile NAME   Select a profile for the next login
+  --delete-profile NAME Delete a custom profile
+  --generate-profile NAME --template TEMPLATE
+                       Create from gaming, coding, or minimal keyword rules
+  --diagnose           Summarize the latest session's launches and exits
+  --export-diagnostics [FILE] Create a post-mortem .tar.gz archive
+  --no-process-check   Skip process status checks in the UI or --list
   --enable FILE        Enable an entry
   --disable FILE       Disable an entry
   --delete FILE        Delete a user entry
@@ -1665,6 +4577,7 @@ SYMBOLS:
   [-]  Disabled at login
   ●    Currently running
   ○    Currently idle
+  —    Process status not checked
 
 POLKIT PROTECTION:
   Before normal applications are started, this tool ensures that one Polkit
@@ -1673,14 +4586,48 @@ POLKIT PROTECTION:
     ~/.local/share/mdeon-autostart/polkit-start.lock
 
 MANAGE ENTRIES PAGE:
-  Switch ON = enabled at login. Switch OFF = disabled.
-  Open / Edit:
+  Use the search field and filters to narrow entries; click Sort to cycle ordering.
+  Click the ON/OFF badge to toggle entry/profile state. Right-click a row to:
+    edit, run now, view diagnostics, toggle, or delete a user entry.
     The "Enabled at login" switch applies immediately.
+    "Restart if stopped" opts this entry into Monitor Mode.
     Other fields are saved only when Save is pressed.
+
+STARTUP PROFILES:
+  Profile rules can suppress entries that are enabled by XDG, but cannot
+  re-enable entries disabled by their .desktop files.
+  Use Profiles in the sidebar to select a next-login profile, edit per-profile
+  entry rules, or generate an optional keyword template.
+  Template rules are heuristics; review the generated entries before activation.
+
+MONITOR MODE:
+  Use Settings in the sidebar to start or stop the optional background monitor.
+  Only enabled entries with "Restart if stopped" set to ON are supervised.
+  The monitor first observes an entry running, then retries it up to 5 times if it stops.
+  It does not replace the one-shot --session startup command.
 
 STARTUP PHASES:
   Entries launch in this order:
     Initialization -> WindowManager -> Panel -> Desktop -> Application
+
+DEPENDENCY RULES:
+  Optional per-entry rules live in ~/.config/mdeon-autostart/dependencies.conf:
+    [nextcloud.desktop]
+    wait_for_dbus = org.freedesktop.secrets
+    timeout = 15
+
+    [dock.desktop]
+    wait_for_process = mutter
+    timeout = 20
+    require_network = true
+    require_online = ping:1.1.1.1
+    require_connection = ethernet
+  D-Bus names use the session bus by default; prefix with system: or session:
+  to select a bus explicitly. Multiple wait and network rules are combined with AND.
+  Network rules are checked once when an entry is due; unmet conditions skip it.
+  require_network checks for an active default route. require_online supports
+  ping:HOST or url:HTTP_URL. require_connection supports ethernet or wifi.
+  When a dependency wait times out, the entry launches anyway.
 """
         self._show_info("Manual / Help", help_text)
 
@@ -1761,6 +4708,8 @@ def run_x11():
     x11.XFlush.argtypes = [ctypes.c_void_p]
     x11.XPending.restype = ctypes.c_int
     x11.XPending.argtypes = [ctypes.c_void_p]
+    x11.XConnectionNumber.restype = ctypes.c_int
+    x11.XConnectionNumber.argtypes = [ctypes.c_void_p]
     x11.XKeycodeToKeysym.restype = ctypes.c_ulong
     x11.XKeycodeToKeysym.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int]
     x11.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
@@ -1768,6 +4717,7 @@ def run_x11():
     display = x11.XOpenDisplay(None)
     if not display:
         raise RuntimeError("Cannot open X11 display.")
+    display_fd = x11.XConnectionNumber(display)
 
     screen = x11.XDefaultScreen(display)
     root = x11.XRootWindow(display, screen)
@@ -1851,7 +4801,12 @@ def run_x11():
                 kev = ctypes.cast(ctypes.byref(ev), ctypes.POINTER(XKeyEvent)).contents
                 keysym = x11.XKeycodeToKeysym(display, kev.keycode, 0)
                 manager.handle_key(keysym)
-        time.sleep(0.02)
+        manager.refresh_live_status_if_due()
+        timeout = max(0.0, manager.next_live_refresh - time.monotonic())
+        try:
+            select.select([display_fd], [], [], timeout)
+        except InterruptedError:
+            continue
 
 # ----------------------------------------------------------------------
 # Wayland Window Backend
@@ -1869,8 +4824,21 @@ Usage:
   mdeon-autostart                      Open Cairo UI (Auto X11 / Wayland)
   mdeon-autostart --session            Start enabled autostart entries sequentially
   mdeon-autostart --session-parallel   Start enabled autostart entries in parallel
+  mdeon-autostart --monitor            Supervise opted-in entries until stopped
   mdeon-autostart --dry-run            Print execution breakdown without launching
   mdeon-autostart --list               List known autostart entries
+  mdeon-autostart --profiles           List startup profiles and active profile
+  mdeon-autostart --create-profile NAME Create an empty custom profile
+  mdeon-autostart --set-profile NAME   Select profile for the next login
+  mdeon-autostart --delete-profile NAME Delete a custom profile
+  mdeon-autostart --generate-profile NAME --template TEMPLATE
+                                       Create gaming, coding, or minimal rules
+  mdeon-autostart --diagnose           Summarize latest session failures and exits
+  mdeon-autostart --export-diagnostics [FILE.tar.gz] Export logs and system details
+  Dependencies and network rules: ~/.config/mdeon-autostart/dependencies.conf
+  Profiles: ~/.config/mdeon-autostart/profiles/ (suppress only; XDG disabled
+  entries remain disabled). Templates are heuristics; review before activation.
+  mdeon-autostart --no-process-check   Skip running-process checks in the UI or --list
   mdeon-autostart --enable FILE.desktop Enable an autostart entry
   mdeon-autostart --disable FILE.desktop Disable an autostart entry
   mdeon-autostart --delete FILE.desktop Delete a user autostart entry
@@ -1883,17 +4851,39 @@ def cli_list():
         fn = ENTRY_FILE[base]
         df = DesktopFile(fn)
         st = "enabled" if df.enabled() else "disabled"
-        rn = "running" if is_process_running(df.get("Exec", ""), base) else "idle"
+        running = is_process_running(df.get("Exec", ""), base)
+        if running is None:
+            rn = "not checked"
+        else:
+            rn = "running" if running else "idle"
         src = "user" if is_inside_dir(fn, USER_DIR) else "system"
         print(f"{base}\t{st}\t{rn}\t{src}\t{df.get('Name', base)}\t{clean_exec(strip_quotes(df.get('Exec', '')))}")
 
+def cli_profiles():
+    try:
+        active_profile = get_active_profile()
+        for profile in list_profiles():
+            active = " (active; next login)" if profile == active_profile else ""
+            print(f"{profile}{active}")
+    except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+        print(f"Could not list profiles: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
 def main():
-    global DRY_RUN, USE_PARALLEL
+    global CHECK_PROCESS_STATUS, DRY_RUN, USE_PARALLEL
     args = sys.argv[1:]
+    CHECK_PROCESS_STATUS = "--no-process-check" not in args
+    args = [arg for arg in args if arg != "--no-process-check"]
     if args:
         if args[0] in ("-h", "--help"):
             print_cli_help()
             return 0
+        if args[0] == "--monitor":
+            if not CHECK_PROCESS_STATUS:
+                logger.error("--no-process-check cannot be used with --monitor.")
+                return 2
+            return run_process_monitor()
         if args[0] == "--session":
             USE_PARALLEL = False
             execute_entries()
@@ -1908,6 +4898,76 @@ def main():
             return 0
         if args[0] == "--list":
             cli_list()
+            return 0
+        if args[0] == "--profiles":
+            if len(args) != 1:
+                print("Usage: mdeon-autostart --profiles", file=sys.stderr)
+                return 2
+            return cli_profiles()
+        if args[0] == "--create-profile":
+            if len(args) != 2:
+                print("Usage: mdeon-autostart --create-profile NAME", file=sys.stderr)
+                return 2
+            try:
+                profile = create_profile(args[1])
+            except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+                print(f"Could not create profile: {exc}", file=sys.stderr)
+                return 1
+            print(f"Created profile: {profile}")
+            return 0
+        if args[0] == "--set-profile":
+            if len(args) != 2:
+                print("Usage: mdeon-autostart --set-profile NAME", file=sys.stderr)
+                return 2
+            try:
+                save_active_profile(args[1])
+            except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+                print(f"Could not select profile: {exc}", file=sys.stderr)
+                return 1
+            print(f"Active profile set to {args[1]} for the next login.")
+            return 0
+        if args[0] == "--delete-profile":
+            if len(args) != 2:
+                print("Usage: mdeon-autostart --delete-profile NAME", file=sys.stderr)
+                return 2
+            try:
+                delete_profile(args[1])
+            except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+                print(f"Could not delete profile: {exc}", file=sys.stderr)
+                return 1
+            print(f"Deleted profile: {args[1]}")
+            return 0
+        if args[0] == "--generate-profile":
+            if len(args) != 4 or args[2] != "--template":
+                print(
+                    "Usage: mdeon-autostart --generate-profile NAME "
+                    "--template gaming|coding|minimal",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                disabled = generate_smart_profile(args[1], args[3])
+            except (OSError, RuntimeError, configparser.Error, ValueError) as exc:
+                print(f"Could not generate profile: {exc}", file=sys.stderr)
+                return 1
+            print(
+                f"Created profile {args[1]} with {len(disabled)} blocked entries. "
+                "Review it before selecting it."
+            )
+            return 0
+        if args[0] == "--diagnose":
+            print(diagnose_session())
+            return 0
+        if args[0] == "--export-diagnostics":
+            if len(args) > 2:
+                print("Usage: mdeon-autostart --export-diagnostics [FILE.tar.gz]", file=sys.stderr)
+                return 2
+            destination = args[1] if len(args) == 2 else None
+            try:
+                print(export_diagnostics(destination))
+            except (OSError, RuntimeError, tarfile.TarError) as exc:
+                print(f"Could not export diagnostics: {exc}", file=sys.stderr)
+                return 1
             return 0
         if args[0] == "--enable" and len(args) > 1:
             collect_entries()
@@ -1930,6 +4990,9 @@ def main():
             return 0
 
     # UI Launch Dispatcher
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        detach_from_terminal()
+
     if SESSION_TYPE == "wayland" and os.environ.get("WAYLAND_DISPLAY"):
         try:
             run_wayland()

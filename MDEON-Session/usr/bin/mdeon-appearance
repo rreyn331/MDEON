@@ -22,6 +22,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import cairo
+from mdeon_cairo_gtk import run_cairo_gtk
+from mdeon_detach import detach_from_terminal
 from mdeon_theme import ThemedContext, prefers_light_scheme
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -1576,7 +1578,10 @@ class MdeonAppearanceCore:
             self.scrollbar_dragging = False
             self.redraw()
 
-    def handle_key(self, keysym):
+    def handle_button_release(self, button=1):
+        self.handle_release(button)
+
+    def handle_key(self, keysym, _text=""):
         if keysym == 0xff1b:  # Escape
             if self.active_dropdown:
                 self.active_dropdown = None
@@ -1832,11 +1837,30 @@ def run_x11():
 # Application Entrypoint
 # ----------------------------------------------------------------------
 def main():
-    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    try:
+        session_type = os.environ.get(
+            "XDG_SESSION_TYPE",
+            "wayland" if os.environ.get("WAYLAND_DISPLAY") else "x11",
+        ).lower()
+        if session_type == "wayland" and os.environ.get("WAYLAND_DISPLAY"):
+            detach_from_terminal()
+            try:
+                run_cairo_gtk(MdeonAppearanceCore, APP_NAME, 780, 760, 600, 500)
+                return 0
+            except Exception as exc:
+                if not os.environ.get("DISPLAY"):
+                    raise
+                logger.warning(
+                    "Wayland window startup failed (%s); falling back to X11.", exc
+                )
+                return run_x11()
+
+        if os.environ.get("DISPLAY"):
+            detach_from_terminal()
+            return run_x11()
+
         logger.error("No graphical display found ($DISPLAY or $WAYLAND_DISPLAY).")
         return 1
-    try:
-        return run_x11()
     except Exception as exc:
         logger.exception("Fatal runtime error: %s", exc)
         return 1

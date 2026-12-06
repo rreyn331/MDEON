@@ -9,7 +9,7 @@ def run_cairo_gtk(app_class, title, width, height, min_width, min_height):
 
         gi.require_version("Gdk", "4.0")
         gi.require_version("Gtk", "4.0")
-        from gi.repository import Gdk, Gtk
+        from gi.repository import Gdk, GLib, Gtk
     except (ImportError, ValueError) as exc:
         raise RuntimeError("GTK4 Python bindings are required for the Wayland UI.") from exc
 
@@ -54,6 +54,14 @@ def run_cairo_gtk(app_class, title, width, height, min_width, min_height):
         area.set_draw_func(draw)
         cairo_app = app_class(width, height, request_draw)
         state["app"] = cairo_app
+
+        def refresh_live_status():
+            if not window.get_visible():
+                return False
+            cairo_app.refresh_live_status_if_due()
+            return True
+
+        GLib.timeout_add_seconds(10, refresh_live_status)
 
         click = Gtk.GestureClick.new()
 
