@@ -27,26 +27,6 @@ WALLPAPER=""
 FALLBACK_COLOR="#FFB6C1"
 
 # ==========================================================
-# COMMON VOLUME SETTINGS
-# Used by both sessions unless backend-specific override is set.
-# ==========================================================
-
-VOLUME="pasystray"
-VOLUME_OPTIONS=""
-USE_VOLUME="true"
-
-# Optional backend-specific volume overrides.
-# Leave empty to use the common values above.
-
-X11_VOLUME=""
-X11_VOLUME_OPTIONS=""
-X11_USE_VOLUME=""
-
-WAYLAND_VOLUME=""
-WAYLAND_VOLUME_OPTIONS=""
-WAYLAND_USE_VOLUME=""
-
-# ==========================================================
 # COMMON DESKTOP MANAGER FALLBACKS
 # Used by both sessions unless backend-specific values override it.
 # ==========================================================
