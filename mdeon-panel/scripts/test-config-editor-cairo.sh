@@ -23,4 +23,4 @@ fi
 cmake -S "$ROOT" -B "$BUILD_DIR" \
   -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-Debug}" "$@"
 cmake --build "$BUILD_DIR" --target mdeon-panel-config --parallel
-exec "$BUILD_DIR/mdeon-panel-config"
+exec "$BUILD_DIR/mdeon-panel-config" "$@"

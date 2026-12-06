@@ -27,3 +27,10 @@ BUILD_DATE="$(date -R)"
 mv "$CHANGELOG_TEMP" "$CHANGELOG"
 
 dpkg-buildpackage -us -uc -b
+
+DIST_DIR="$ROOT/dist"
+mkdir -p "$DIST_DIR"
+find "$ROOT/.." -maxdepth 1 -type f \
+	\( -name "mdeon-panel-cairo_${VERSION}_*.deb" \
+	-o -name "mdeon-panel-cairo-dbgsym_${VERSION}_*.deb" \) \
+	-exec mv -t "$DIST_DIR" {} +
